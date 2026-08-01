@@ -92,10 +92,6 @@ type HostService interface {
 func New(cfg Config, logger *slog.Logger) (*App, error) {
 	cfg = cfg.withDefaults()
 	daeClient := dae.NewClient(cfg.DaeBinary)
-	configuration, err := configstore.NewManager(cfg.DaeConfigPath, cfg.BackupDir, daeClient)
-	if err != nil {
-		return nil, fmt.Errorf("初始化配置管理器: %w", err)
-	}
 	hostManager, err := host.New(host.Options{
 		Backend:     cfg.ServiceBackend,
 		ServiceName: cfg.ServiceName,
@@ -105,6 +101,11 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 	})
 	if err != nil {
 		return nil, fmt.Errorf("初始化主机服务管理器: %w", err)
+	}
+	managedDae := newManagedDaeService(daeClient, hostManager)
+	configuration, err := configstore.NewManager(cfg.DaeConfigPath, cfg.BackupDir, managedDae)
+	if err != nil {
+		return nil, fmt.Errorf("初始化配置管理器: %w", err)
 	}
 	resolvedBackend, err := cfg.ServiceBackend.Resolve()
 	if err != nil {
@@ -137,7 +138,7 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 		setupURLs = bootstrapSetupURLs(cfg.ListenAddress, cfg.BootstrapToken)
 	}
 	dependencies := Dependencies{
-		Dae:            daeClient,
+		Dae:            managedDae,
 		Configuration:  configuration,
 		Host:           hostManager,
 		Authentication: authStore,
