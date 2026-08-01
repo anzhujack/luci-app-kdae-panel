@@ -100,6 +100,10 @@ func (m *procdManager) Status(ctx context.Context) (Status, error) {
 		}
 		if len(instance.Command) > 0 {
 			status.ExecStartPath = instance.Command[0]
+			if instance.Running && commandContainsPath(instance.Command, m.daeBinary) &&
+				processExecutable(instance.PID) == cleanAbsolutePath(m.daeBinary) {
+				status.ExecStartPath = m.daeBinary
+			}
 		}
 	}
 	// ExecStartPath 绝不能留空：调用方靠它判断这台机器上有没有 dae，也靠它
@@ -138,6 +142,38 @@ func (m *procdManager) instance(ctx context.Context) (ubusInstance, bool) {
 		return instance, true
 	}
 	return ubusInstance{}, false
+}
+
+func cleanAbsolutePath(path string) string {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return ""
+	}
+	return filepath.Clean(absolute)
+}
+
+func commandContainsPath(command []string, target string) bool {
+	target = cleanAbsolutePath(target)
+	if target == "" {
+		return false
+	}
+	for _, argument := range command {
+		if cleanAbsolutePath(argument) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func processExecutable(pid int) string {
+	if pid <= 0 {
+		return ""
+	}
+	path, err := os.Readlink(filepath.Join(procRoot, strconv.Itoa(pid), "exe"))
+	if err != nil {
+		return ""
+	}
+	return cleanAbsolutePath(strings.TrimSuffix(path, " (deleted)"))
 }
 
 // unitFileState 把 `/etc/init.d/<name> enabled` 的退出码翻译成开机自启状态。

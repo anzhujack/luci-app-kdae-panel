@@ -502,6 +502,10 @@ func (i *Installer) applyBinary(ctx context.Context, binary []byte, state *State
 	if err != nil {
 		return Status{}, err
 	}
+	if err := preserveFileOwner(staged, info); err != nil {
+		cleanup()
+		return Status{}, err
+	}
 	// 暂存文件在成功改名后已经不存在，用标志位区分，避免 defer 捕获到旧闭包。
 	committed := false
 	defer func() {
@@ -710,12 +714,20 @@ func (i *Installer) restorePrevious(ctx context.Context, target string) restoreO
 		return restoreOutcome{RestoreErr: err}
 	}
 	mode := os.FileMode(binaryMode)
-	if info, err := os.Stat(target); err == nil {
-		mode = info.Mode().Perm()
+	var info os.FileInfo
+	if current, err := os.Stat(target); err == nil {
+		info = current
+		mode = current.Mode().Perm()
 	}
 	staged, cleanup, err := i.stage(binary, target, mode)
 	if err != nil {
 		return restoreOutcome{RestoreErr: err}
+	}
+	if info != nil {
+		if err := preserveFileOwner(staged, info); err != nil {
+			cleanup()
+			return restoreOutcome{RestoreErr: err}
+		}
 	}
 	committed := false
 	defer func() {

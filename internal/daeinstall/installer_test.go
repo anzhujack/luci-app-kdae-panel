@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -324,6 +325,35 @@ func TestInstallUpgrade(t *testing.T) {
 	}
 }
 
+func TestInstallPreservesExistingBinaryOwner(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() != 0 {
+		t.Skip("所有者验证只在 root Unix 测试环境运行")
+	}
+	fetcher := &fakeFetcher{}
+	service := &fakeService{}
+	installer, binaryPath := newTestInstaller(t, fetcher, service)
+	seed(t, binaryPath, "v1")
+	const uid, gid = 1001, 1001
+	if err := os.Chown(binaryPath, uid, gid); err != nil {
+		t.Fatalf("设置测试文件所有者: %v", err)
+	}
+
+	if _, err := installer.Install(context.Background(), elf("v2"), upstream.SourceOfficial, "v2.0.0", "v2.0.0"); err != nil {
+		t.Fatalf("升级失败: %v", err)
+	}
+	info, err := os.Stat(binaryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatal("无法读取 Unix 文件所有者")
+	}
+	if stat.Uid != uid || stat.Gid != gid {
+		t.Fatalf("所有者 = %d:%d，期望 %d:%d", stat.Uid, stat.Gid, uid, gid)
+	}
+}
+
 func TestInstallTargetsServiceExecStartNotConfiguredPath(t *testing.T) {
 	fetcher := &fakeFetcher{}
 	service := &fakeService{}
@@ -453,6 +483,11 @@ func TestInstallRollsBackWhenServiceFailsToStart(t *testing.T) {
 	}
 	installer, binaryPath := newTestInstaller(t, fetcher, service)
 	seed(t, binaryPath, "v1")
+	if runtime.GOOS != "windows" && os.Geteuid() == 0 {
+		if err := os.Chown(binaryPath, 1001, 1001); err != nil {
+			t.Fatalf("设置测试文件所有者: %v", err)
+		}
+	}
 
 	_, err := installer.Install(context.Background(), elf("v2"), upstream.SourceOfficial, "v2.0.0", "v2.0.0")
 	if err == nil {
@@ -475,6 +510,16 @@ func TestInstallRollsBackWhenServiceFailsToStart(t *testing.T) {
 	}
 	if content, _ := os.ReadFile(binaryPath); string(content) != string(elf("v1")) {
 		t.Fatalf("回滚后磁盘内容 = %q，应恢复为旧版本", content)
+	}
+	if runtime.GOOS != "windows" && os.Geteuid() == 0 {
+		info, statErr := os.Stat(binaryPath)
+		if statErr != nil {
+			t.Fatal(statErr)
+		}
+		stat := info.Sys().(*syscall.Stat_t)
+		if stat.Uid != 1001 || stat.Gid != 1001 {
+			t.Fatalf("回滚后所有者 = %d:%d，期望 1001:1001", stat.Uid, stat.Gid)
+		}
 	}
 	// 磁盘已退回旧版本，此前的回滚点必须原样保留，不能被本次失败的安装改写
 	if content, err := os.ReadFile(installer.backupPath); err == nil {

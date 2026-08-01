@@ -47,6 +47,12 @@ const ubusRunning = `{"dae":{"instances":{"instance1":{"running":true,"pid":4321
 const ubusStopped = `{"dae":{"instances":{"instance1":{"running":false,"pid":0,` +
 	`"command":["/usr/bin/dae","run","-c","/etc/dae/config.dae"]}}}}`
 
+const ubusWrappedRunning = `{"dae":{"instances":{"instance1":{"running":true,"pid":4321,` +
+	`"command":["/usr/local/sbin/dae-run-isolated.py","/usr/bin/dae","run","-c","/etc/dae/config.dae"]}}}}`
+
+const ubusWrapperWithoutManagedDae = `{"dae":{"instances":{"instance1":{"running":true,"pid":4321,` +
+	`"command":["/usr/local/sbin/dae-run-isolated.py","/usr/bin/other-daemon"]}}}}`
+
 // fakeProcStartTicks 是假 /proc 里进程的启动时刻（开机后第 60 秒），
 // fakeProcSystemUptime 是假的开机时长，两者相减即期望的运行时长。
 const (
@@ -95,6 +101,13 @@ func fakeProcNamed(t *testing.T, pid int, comm string, rssKB uint64, utime, stim
 	previous := procRoot
 	procRoot = root
 	t.Cleanup(func() { procRoot = previous })
+}
+
+func fakeProcExecutable(t *testing.T, pid int, executable string) {
+	t.Helper()
+	if err := os.Symlink(executable, filepath.Join(procRoot, strconv.Itoa(pid), "exe")); err != nil {
+		t.Fatalf("创建 fake /proc/%d/exe: %v", pid, err)
+	}
 }
 
 func writeFile(t *testing.T, path, content string) {
@@ -185,6 +198,63 @@ func TestProcdStatusRunning(t *testing.T) {
 	}
 	if status.Restarts != 0 {
 		t.Fatalf("Restarts = %d，procd 拿不到重启计数，必须留空", status.Restarts)
+	}
+}
+
+func TestProcdStatusUsesManagedDaeBehindWrapper(t *testing.T) {
+	dir := initScriptDir(t, "dae")
+	fakeProc(t, 4321, 2048, 30, 20, "")
+	fakeProcExecutable(t, 4321, "/usr/bin/dae")
+	runner := &scriptedRunner{t: t, replies: map[string]command.Result{
+		`ubus call service list {"name":"dae"}`: {Stdout: ubusWrappedRunning},
+		filepath.Join(dir, "dae") + " enabled":  {},
+	}}
+	manager := newTestProcdManager(t, runner)
+
+	status, err := manager.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status 返回错误: %v", err)
+	}
+	if status.ExecStartPath != "/usr/bin/dae" {
+		t.Fatalf("ExecStartPath = %q，期望受管二进制 /usr/bin/dae", status.ExecStartPath)
+	}
+}
+
+func TestProcdStatusDoesNotTrustWrapperArgumentWithoutMatchingProcessExe(t *testing.T) {
+	dir := initScriptDir(t, "dae")
+	fakeProc(t, 4321, 2048, 30, 20, "")
+	fakeProcExecutable(t, 4321, "/usr/bin/other-daemon")
+	runner := &scriptedRunner{t: t, replies: map[string]command.Result{
+		`ubus call service list {"name":"dae"}`: {Stdout: ubusWrappedRunning},
+		filepath.Join(dir, "dae") + " enabled":  {},
+	}}
+	manager := newTestProcdManager(t, runner)
+
+	status, err := manager.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status 返回错误: %v", err)
+	}
+	if status.ExecStartPath != "/usr/local/sbin/dae-run-isolated.py" {
+		t.Fatalf("ExecStartPath = %q，进程实际不是受管 dae 时必须保留 wrapper", status.ExecStartPath)
+	}
+}
+
+func TestProcdStatusDoesNotInferManagedDaeAbsentFromCommand(t *testing.T) {
+	dir := initScriptDir(t, "dae")
+	fakeProc(t, 4321, 2048, 30, 20, "")
+	fakeProcExecutable(t, 4321, "/usr/bin/dae")
+	runner := &scriptedRunner{t: t, replies: map[string]command.Result{
+		`ubus call service list {"name":"dae"}`: {Stdout: ubusWrapperWithoutManagedDae},
+		filepath.Join(dir, "dae") + " enabled":  {},
+	}}
+	manager := newTestProcdManager(t, runner)
+
+	status, err := manager.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status 返回错误: %v", err)
+	}
+	if status.ExecStartPath != "/usr/local/sbin/dae-run-isolated.py" {
+		t.Fatalf("ExecStartPath = %q，命令未引用受管 dae 时必须保留 wrapper", status.ExecStartPath)
 	}
 }
 
