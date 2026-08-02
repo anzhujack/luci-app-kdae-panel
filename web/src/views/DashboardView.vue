@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   NAlert,
   NButton,
@@ -24,8 +24,9 @@ import {
 } from '@vicons/ionicons5'
 import { RouterLink } from 'vue-router'
 import { APIError, getJSON, postJSON } from '../api/client'
-import type { ConfigDocument, DaeReport, ServiceStatus } from '../types/api'
+import type { ConfigDocument, DaeReport, RuntimeConnectionsPage, ServiceStatus } from '../types/api'
 import { formatBytes, formatDurationNanoseconds, formatUptime } from '../utils/format'
+import { useRuntimeConnectionsPolling } from '../composables/useRuntimeConnectionsPolling'
 import { parseGroups, parseRoutingRules, readSection } from '../utils/daeconf'
 import { useBackendStore } from '../stores/backend'
 
@@ -39,6 +40,19 @@ const configContent = ref<string | null>(null)
 const serviceError = ref('')
 const daeError = ref('')
 const configError = ref('')
+const runtimeConnections = ref<RuntimeConnectionsPage | null>(null)
+const runtimeConnectionsError = ref('')
+
+async function refreshRuntimeConnections() {
+  try {
+    runtimeConnections.value = await getJSON<RuntimeConnectionsPage>('/api/v1/runtime/connections?limit=0')
+    runtimeConnectionsError.value = ''
+  } catch (error) {
+    runtimeConnectionsError.value = error instanceof Error ? error.message : '无法读取活动连接'
+  }
+}
+
+const runtimePolling = useRuntimeConnectionsPolling({ refresh: refreshRuntimeConnections, intervalMs: 3000 })
 
 const running = computed(() => service.value?.activeState === 'active')
 const statusType = computed(() => running.value ? 'success' : service.value?.activeState === 'failed' ? 'error' : 'warning')
@@ -115,7 +129,9 @@ const backend = useBackendStore()
 onMounted(() => {
   void backend.ensure()
   void refresh()
+  runtimePolling.start()
 })
+onBeforeUnmount(() => runtimePolling.dispose())
 </script>
 
 <template>
@@ -133,6 +149,27 @@ onMounted(() => {
 
     <NAlert v-if="serviceError" type="error" closable @close="serviceError = ''">{{ serviceError }}</NAlert>
     <NAlert v-if="daeError" type="warning" closable @close="daeError = ''">{{ daeError }}</NAlert>
+
+    <NCard class="runtime-summary-band" size="small">
+      <div class="runtime-summary-copy">
+        <NText depth="3">dae 活动连接</NText>
+        <div class="runtime-summary-values">
+          <strong>{{ runtimeConnections?.counts.total ?? '—' }}</strong>
+          <span>TCP {{ runtimeConnections?.counts.tcp ?? '—' }}</span>
+          <span>UDP {{ runtimeConnections?.counts.udp ?? '—' }}</span>
+        </div>
+        <small v-if="runtimeConnectionsError">{{ runtimeConnectionsError }}</small>
+        <small v-else>dae 进程内部当前 flow / session</small>
+      </div>
+      <RouterLink :to="{ name: 'connections' }" custom>
+        <template #default="{ navigate }">
+          <NButton secondary type="primary" icon-placement="right" @click="navigate">
+            <template #icon><NIcon><ArrowForwardOutline /></NIcon></template>
+            查看明细
+          </NButton>
+        </template>
+      </RouterLink>
+    </NCard>
 
     <NGrid responsive="screen" cols="1 s:2 l:4" :x-gap="14" :y-gap="14">
       <NGridItem>

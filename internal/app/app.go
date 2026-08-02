@@ -28,6 +28,7 @@ import (
 	"github.com/tuoro/kdae-panel/internal/host"
 	"github.com/tuoro/kdae-panel/internal/netprobe"
 	"github.com/tuoro/kdae-panel/internal/panelupdate"
+	"github.com/tuoro/kdae-panel/internal/runtimeapi"
 	"github.com/tuoro/kdae-panel/internal/schedule"
 	"github.com/tuoro/kdae-panel/internal/upstream"
 	"github.com/tuoro/kdae-panel/internal/webui"
@@ -47,6 +48,10 @@ type DaeService interface {
 	Sysdump(ctx context.Context) (dae.Sysdump, error)
 }
 
+type RuntimeConnectionService interface {
+	Connections(ctx context.Context, query runtimeapi.Query) (runtimeapi.Page, error)
+}
+
 type ConfigurationService interface {
 	Read(ctx context.Context) (configstore.Document, error)
 	Validate(ctx context.Context, content string) error
@@ -59,18 +64,19 @@ type ConfigurationService interface {
 }
 
 type Dependencies struct {
-	Dae            DaeService
-	Configuration  ConfigurationService
-	Host           HostService
-	Authentication AuthenticationService
-	Probe          ProbeService
-	Schedule       ScheduleService
-	GeoSchedule    ScheduleService
-	Install        InstallService
-	Geo            GeoService
-	PanelRelease   PanelReleaseChecker
-	PanelUpdate    PanelUpdateService
-	GitHub         GitHubCredentialService
+	Dae                DaeService
+	Configuration      ConfigurationService
+	Host               HostService
+	Authentication     AuthenticationService
+	Probe              ProbeService
+	Schedule           ScheduleService
+	GeoSchedule        ScheduleService
+	Install            InstallService
+	Geo                GeoService
+	PanelRelease       PanelReleaseChecker
+	PanelUpdate        PanelUpdateService
+	GitHub             GitHubCredentialService
+	RuntimeConnections RuntimeConnectionService
 }
 
 type AuthenticationService interface {
@@ -91,6 +97,10 @@ type HostService interface {
 
 func New(cfg Config, logger *slog.Logger) (*App, error) {
 	cfg = cfg.withDefaults()
+	runtimeConnections, err := runtimeapi.New(runtimeapi.DefaultSocketPath)
+	if err != nil {
+		return nil, fmt.Errorf("初始化 dae 活动连接客户端: %w", err)
+	}
 	daeClient := dae.NewClient(cfg.DaeBinary)
 	hostManager, err := host.New(host.Options{
 		Backend:     cfg.ServiceBackend,
@@ -138,12 +148,13 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 		setupURLs = bootstrapSetupURLs(cfg.ListenAddress, cfg.BootstrapToken)
 	}
 	dependencies := Dependencies{
-		Dae:            managedDae,
-		Configuration:  configuration,
-		Host:           hostManager,
-		Authentication: authStore,
-		Probe:          netprobe.New(),
-		GitHub:         githubCredentials,
+		Dae:                managedDae,
+		Configuration:      configuration,
+		Host:               hostManager,
+		Authentication:     authStore,
+		Probe:              netprobe.New(),
+		GitHub:             githubCredentials,
+		RuntimeConnections: runtimeConnections,
 	}
 	if cfg.EnableDaeInstall {
 		installer, err := daeinstall.New(daeinstall.Options{
@@ -341,6 +352,7 @@ func NewWithDependencies(cfg Config, logger *slog.Logger, dependencies Dependenc
 	})
 	registerConfigurationRoutes(router, dependencies.Configuration, operations)
 	registerServiceRoutes(router, dependencies.Dae, dependencies.Host, operations)
+	registerRuntimeConnectionRoutes(router, dependencies.RuntimeConnections)
 	registerProbeRoutes(router, dependencies.Probe, logger)
 	registerScheduleRoutes(router, "/api/v1/schedule/reload", scheduleService)
 	registerScheduleRoutes(router, "/api/v1/schedule/geo", geoScheduleService)

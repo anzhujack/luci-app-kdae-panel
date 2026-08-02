@@ -291,3 +291,36 @@ export interface HealthStatus {
   version?: string
   backend?: string
 }
+
+/** dae 进程内部真实活动 flow/session 的只读快照；counts 不来自 conntrack 或系统 socket。 */
+export interface RuntimeConnectionCounts {
+  tcp: number
+  udp: number
+  total: number
+}
+
+export type RuntimeConnectionProtocol = 'tcp' | 'udp'
+
+export interface RuntimeConnection {
+  id: string
+  protocol: RuntimeConnectionProtocol
+  source: string
+  destination: string
+  domain?: string
+  target: string
+  outbound?: string
+  node?: string
+  mark: number
+  startedAt: string
+  ageSeconds: number
+}
+
+export interface RuntimeConnectionsPage {
+  generatedAt: string
+  counts: RuntimeConnectionCounts
+  matched: number
+  offset: number
+  limit: number
+  truncated: boolean
+  items: RuntimeConnection[]
+}

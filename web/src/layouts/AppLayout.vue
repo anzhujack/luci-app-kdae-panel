@@ -24,6 +24,7 @@ import {
   GitNetworkOutline,
   GridOutline,
   LogOutOutline,
+  PulseOutline,
   ReaderOutline,
   SettingsOutline,
 } from '@vicons/ionicons5'
@@ -50,6 +51,7 @@ function menuLink(label: string, name: string, icon: typeof GridOutline): MenuOp
 
 const menuOptions: MenuOption[] = [
   menuLink('运行概览', 'dashboard', GridOutline),
+  menuLink('活动连接', 'connections', PulseOutline),
   menuLink('代理编排', 'orchestration', GitNetworkOutline),
   menuLink('配置管理', 'config', DocumentTextOutline),
   menuLink('配置能力', 'schema', CodeSlashOutline),
