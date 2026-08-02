@@ -37,6 +37,9 @@ jobs:
       - name: LuCI 辅助模块测试
         run: node --test openwrt/luci-app-kdae-panel/tests/*.mjs
 
+      - name: OpenWrt backend APK payload 测试
+        run: sh openwrt/kdae-panel/tests/apk_payload_test.sh
+
       - name: 确认嵌入资源已同步
         run: git diff --exit-code -- internal/webui/dist
 

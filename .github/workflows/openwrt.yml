@@ -305,9 +305,9 @@ jobs:
 
       # apk 是 ADB 二进制格式，tar 打不开，只能用 SDK 自带的 apk 工具读。
       #
-      # 这里刻意不断言 Conflicts：OpenWrt 的 apk 打包路径（package-pack.mk 里的 apk mkpkg）
-      # 根本不传这个字段，CONFLICTS:=dae 在 25.12 上会被静默丢掉。25.12 上与官方 dae 包的
-      # 互斥退化成文件冲突——两个包都装 /etc/init.d/dae，apk 会拒绝覆盖。见 docs/openwrt.md。
+      # OpenWrt 的 apk 打包路径不会传 CONFLICTS，因此 25.12 的 backend APK 必须
+      # 只管理面板自身，不能靠文件冲突阻止覆盖现有 /etc/init.d/dae。解包后同时
+      # 断言面板文件存在、dae init 不存在，直接锁定最终 payload 而不是只检查 Makefile。
       - name: 校验 apk
         if: matrix.format == 'apk'
         run: |
@@ -334,10 +334,12 @@ jobs:
           mkdir -p "$workdir/root"
           "$apk_bin" --allow-untrusted extract --no-chown \
             --destination "$workdir/root" "$backend"
-          for path in usr/bin/kdae-panel etc/init.d/kdae-panel etc/init.d/dae \
+          for path in usr/bin/kdae-panel etc/init.d/kdae-panel \
                       etc/config/kdae-panel; do
             [ -f "$workdir/root/$path" ] || { echo "包内缺少 $path"; exit 1; }
           done
+          [ ! -e "$workdir/root/etc/init.d/dae" ] \
+            || { echo "backend APK 不得包含 /etc/init.d/dae"; exit 1; }
 
       # apk 的文件名里没有架构（package-pack.mk 里是 <name>-<version>.apk），三个架构的
       # kdae-panel-<版本>.apk 会在 Release 页撞名。统一补上后缀：ipk 的名字里已经有架构，

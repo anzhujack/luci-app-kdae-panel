@@ -71,7 +71,9 @@ define Package/kdae-panel/install
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/kdae-panel $(1)/usr/bin/kdae-panel
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/kdae-panel.init $(1)/etc/init.d/kdae-panel
-	$(INSTALL_BIN) ./files/dae.init $(1)/etc/init.d/dae
+	# 25.12 的 apk backend 只管理面板，不覆盖设备已有的 dae 服务定义；
+	# 24.10 的 ipk 保留原有 dae init payload。
+	$(if $(CONFIG_USE_APK),,$(INSTALL_BIN) ./files/dae.init $(1)/etc/init.d/dae)
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_CONF) ./files/kdae-panel.config $(1)/etc/config/kdae-panel
 endef
