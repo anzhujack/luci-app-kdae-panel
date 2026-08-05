@@ -221,6 +221,18 @@ export interface GeoFile {
   modTime?: string
   /** 被 path 遮蔽的同名副本；dae 只读优先级最高的那一份。 */
   shadowed?: string[]
+  /** 下一次更新时该文件的落盘位置。 */
+  targetPath: string
+}
+
+export interface GeoResidual {
+  path: string
+  kind: 'temporary' | 'rollback'
+  size: number
+  modTime: string
+  targetPath?: string
+  restorable: boolean
+  deletable: boolean
 }
 
 export type GeoSource = 'loyalsoldier' | 'v2fly' | `custom:${string}`
@@ -260,6 +272,7 @@ export interface GeoStatus {
   targetDir: string
   searchPath: string[]
   files: GeoFile[]
+  residuals?: GeoResidual[]
   updatable: boolean
   problem?: string
   managed?: GeoState
@@ -327,7 +340,24 @@ export interface LatencyResult {
   port: number
   reachable: boolean
   latencyMs?: number
+  resolvedIp?: string
+  method?: 'tcp' | 'icmp'
   error?: string
+}
+
+export interface SubscriptionNode {
+  name: string
+  protocol?: string
+  host?: string
+  matches: number
+}
+
+export interface SubscriptionNodeSource {
+  tag: string
+  nodes: SubscriptionNode[]
+  cachedAt: string
+  skipped?: number
+  problem?: string
 }
 
 export interface LogEntry {
@@ -344,4 +374,63 @@ export interface HealthStatus {
   status: string
   version?: string
   backend?: string
+}
+
+export interface ConnectionEvent {
+  at: string
+  network: 'tcp4' | 'tcp6' | 'udp4' | 'udp6'
+  src: string
+  dst: string
+  dstAddr?: string
+  sniffed?: string
+  outbound?: string
+  dialer?: string
+  policy?: string
+  pname?: string
+  mac?: string
+  offloaded?: boolean
+  approxTime?: boolean
+}
+
+export interface ConnectionEndpoint {
+  address: string
+  count: number
+}
+
+export interface ConnectionFacet {
+  id: string
+  label: string
+  count: number
+  note?: string
+}
+
+export interface ConnectionFacets {
+  targets: ConnectionFacet[]
+  clients: ConnectionFacet[]
+  nodes: ConnectionFacet[]
+  groups: ConnectionFacet[]
+}
+
+export interface ConnectionsResponse {
+  snapshotAt: string
+  snapshotOk: boolean
+  serviceRunning: boolean
+  socketWindowSeconds: number
+  logsOk: boolean
+  logLevel?: 'error' | 'warn' | 'info' | 'debug' | 'trace'
+  dropped?: number
+  truncated?: boolean
+  facetLimited?: boolean
+  summary: {
+    outboundTcp: number
+    udpSockets: number
+    sampledTcpPeak: number
+    sampledUdpPeak: number
+    windowEvents: number
+    windowClients: number
+    windowTargets: number
+  }
+  facets: ConnectionFacets
+  endpoints: ConnectionEndpoint[]
+  entries: ConnectionEvent[]
 }

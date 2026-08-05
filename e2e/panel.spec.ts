@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 
@@ -18,14 +18,15 @@ const UPDATE_SCREENSHOTS = process.env.UPDATE_README_SCREENSHOTS === 'true'
 async function capture(page: import('@playwright/test').Page, name: string, width: number, height: number) {
   if (!UPDATE_SCREENSHOTS) return
   await page.setViewportSize({ width, height })
-  await page.evaluate(() => window.scrollTo(0, 0))
-  const content = page.locator('.app-content > .n-layout-scroll-container')
-  if (await content.count()) {
-    await content.evaluate((element) => {
+  // 桌面布局把外壳钉在一屏内，滚的是布局自己的容器而不是文档；具体哪一层在滚
+  // 取决于内容高度，逐个归零最省心。
+  await page.evaluate(() => {
+    window.scrollTo(0, 0)
+    document.querySelectorAll('.n-layout-scroll-container').forEach((element) => {
       element.scrollTop = 0
       element.scrollLeft = 0
     })
-  }
+  })
   await expect(page.locator('.n-message:visible')).toHaveCount(0, { timeout: 6_000 })
   await page.screenshot({
     path: join(here, '..', 'docs', 'screenshots', name),
@@ -51,6 +52,7 @@ async function mockInstalledGeoForScreenshot(route: import('@playwright/test').R
     ...file,
     present: true,
     path: `/etc/dae/${file.name}`,
+    targetPath: `/etc/dae/${file.name}`,
     size: file.name === 'geoip.dat' ? 24_371_200 : 47_923_712,
     modTime: '2026-08-01T08:00:00Z',
     shadowed: [],
@@ -112,7 +114,7 @@ async function expectColumnsAligned(locator: import('@playwright/test').Locator)
 // 这是唯一同时压到路由守卫、CSRF、配置事务与 dae 校验桩的测试，
 // 步骤之间共享账号与磁盘状态，因此收在一个用例里按序执行。
 test('首次初始化到编排保存的完整链路', async ({ page }) => {
-  test.setTimeout(UPDATE_SCREENSHOTS ? 120_000 : 90_000)
+  test.setTimeout(UPDATE_SCREENSHOTS ? 150_000 : 120_000)
   await test.step('通过一次性链接初始化管理员', async () => {
     await page.goto('/setup#bootstrap=e2e-bootstrap')
     await expect(page.locator('link[rel="icon"]')).toHaveAttribute('href', '/favicon.svg')
@@ -139,8 +141,20 @@ test('首次初始化到编排保存的完整链路', async ({ page }) => {
   })
 
   await test.step('Geo 数据是独立入口并可持久化自定义来源', async () => {
-    await page.goto('/geo')
+    const dashboardLink = page.locator('.app-sidebar a[href="/"]')
+    const geoLink = page.locator('.app-sidebar a[href="/geo"]')
+    await geoLink.click()
+    await expect(page).toHaveURL(/\/geo$/)
     await expect(page.getByRole('heading', { name: 'Geo 数据', level: 2 })).toBeVisible()
+    await expect(page.locator('.app-sidebar .n-menu-item-content', { hasText: 'Geo 数据' })).toHaveClass(/n-menu-item-content--selected/)
+    await expect(dashboardLink).not.toHaveAttribute('aria-current', 'page')
+    await expect(dashboardLink).not.toHaveClass(/router-link-active/)
+    expect(await dashboardLink.evaluate((link) => !link.closest('.n-menu-item-content')?.matches(':focus-within'))).toBe(true)
+    expect(await geoLink.evaluate((link) => document.activeElement === link)).toBe(true)
+    expect(await dashboardLink.evaluate((link) => {
+      const item = link.closest('.n-menu-item-content')
+      return item ? getComputedStyle(item, '::before').transitionDuration : null
+    })).toBe('0s')
     await expect(page.getByText('geoip.dat', { exact: true })).toBeVisible()
     await expect(page.getByText('geosite.dat', { exact: true })).toBeVisible()
 
@@ -200,6 +214,50 @@ test('首次初始化到编排保存的完整链路', async ({ page }) => {
     await expect(cleanupRow).toHaveCount(0)
     await expect(cleanupManager.getByText('尚未添加自定义来源')).toBeVisible()
     await cleanupManager.locator('.n-base-close').click()
+
+    const residualRoute = async (route: import('@playwright/test').Route) => {
+      if (route.request().method() !== 'GET') return route.continue()
+      const response = await route.fetch()
+      const body = await response.json()
+      await route.fulfill({
+        response,
+        json: {
+          ...body,
+          status: {
+            ...body.status,
+            updatable: false,
+            problem: '发现上次 Geo 更新遗留的回滚点',
+            residuals: [
+              {
+                path: '/etc/dae/geosite.dat.kdae-panel-previous',
+                kind: 'rollback',
+                size: 47_923_712,
+                modTime: '2026-08-01T07:00:00Z',
+                targetPath: '/etc/dae/geosite.dat',
+                restorable: true,
+                deletable: false,
+              },
+              {
+                path: '/etc/dae/.kdae-panel-geo-abandoned-transaction-file-with-a-long-name',
+                kind: 'temporary',
+                size: 24_371_200,
+                modTime: '2026-08-01T06:00:00Z',
+                restorable: false,
+                deletable: true,
+              },
+            ],
+          },
+        },
+      })
+    }
+    await page.route('**/api/v1/dae/geo', residualRoute)
+    await page.reload()
+    await expect(page.getByRole('button', { name: '恢复缺失文件' })).toBeVisible()
+    await expect(page.getByRole('button', { name: '清理安全残留' })).toBeVisible()
+    await page.setViewportSize({ width: 390, height: 844 })
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(1)
+    await page.unroute('**/api/v1/dae/geo', residualRoute)
+    await page.setViewportSize({ width: 1600, height: 900 })
   })
 
   await test.step('导入节点并保存重载，改动落到磁盘', async () => {
@@ -337,7 +395,7 @@ test('首次初始化到编排保存的完整链路', async ({ page }) => {
     await expect(subscriptionRow).toBeVisible()
     await subscriptionRow.getByRole('button', { name: '编辑' }).click()
     const subscriptionModal = page.locator('.n-modal', { hasText: '编辑订阅' })
-    await subscriptionModal.getByPlaceholder('https://example.com/subscription').fill('https://example.com/e2e-updated')
+    await subscriptionModal.getByPlaceholder('https://example.com/subscription').fill('https-file://example.com/e2e-updated')
     await subscriptionModal.getByRole('button', { name: '确定' }).click()
     await expect(subscriptionRow).toContainText('e2e-updated')
 
@@ -347,12 +405,35 @@ test('首次初始化到编排保存的完整链路', async ({ page }) => {
     await groupModal.getByRole('button', { name: '选择节点' }).click()
     await groupModal.getByTestId('group-node-picker').locator('.n-base-selection').click()
     await clickVisibleOption(page, 'E2E-01')
-    await groupModal.getByRole('button', { name: '选择订阅' }).click()
+    await groupModal.getByRole('button', { name: '订阅节点' }).click()
+    await groupModal.getByTestId('group-subscription-node-source').locator('.n-base-selection').click()
+    await clickVisibleOption(page, 'e2e_sub')
+    await groupModal.getByTestId('group-subscription-node-picker').locator('.n-base-selection').click()
+    await clickVisibleOption(page, 'SUB-HK')
+    await groupModal.getByRole('button', { name: '整份订阅' }).click()
     await groupModal.getByTestId('group-subscription-picker').locator('.n-base-selection').click()
     await clickVisibleOption(page, 'e2e_sub')
     await groupModal.getByRole('button', { name: '应用到编排' }).click()
     await expect(groupItem).toContainText('节点：E2E-01')
+    await expect(groupItem).toContainText('订阅 e2e_sub：SUB-HK')
     await expect(groupItem).toContainText('订阅：e2e_sub')
+
+    // 再建一个只含显式本地节点的 fixed 分组：候选顺序可以静态展开为节点名
+    // （不同于 proxy 混合了三种过滤类型），后续的 fixed 分组快速切换 tab 会复用它。
+    await groups.getByPlaceholder('新分组名，如 proxy').fill('e2e_fixed')
+    await groups.locator('.group-policy-select').locator('.n-base-selection').click()
+    await clickVisibleOption(page, 'fixed(n)')
+    await groups.getByRole('button', { name: '新建' }).click()
+    const fixedGroupItem = groups.locator('.group-item', { hasText: 'e2e_fixed' })
+    await fixedGroupItem.getByRole('button', { name: '编辑' }).click()
+    const fixedGroupModal = page.getByTestId('group-editor-modal')
+    await fixedGroupModal.getByRole('button', { name: '选择节点' }).click()
+    await fixedGroupModal.getByTestId('group-node-picker').locator('.n-base-selection').click()
+    await clickVisibleOption(page, 'E2E-01')
+    await fixedGroupModal.getByTestId('group-node-picker').locator('.n-base-selection').click()
+    await clickVisibleOption(page, 'SG-01')
+    await fixedGroupModal.getByRole('button', { name: '应用到编排' }).click()
+    await expect(fixedGroupItem).toContainText('节点：E2E-01、SG-01')
 
     const routing = page.getByTestId('routing-card')
     await routing.getByRole('button', { name: '添加规则' }).click()
@@ -392,10 +473,14 @@ test('首次初始化到编排保存的完整链路', async ({ page }) => {
     const saved = readFileSync(configPath, 'utf8')
     expect(saved).toContain(NODE_LINK)
     expect(saved).toContain(`E2E-01: '${NODE_LINK}'`)
-    expect(saved).toContain("e2e_sub: 'https://example.com/e2e-updated'")
+    expect(saved).toContain("e2e_sub: 'https-file://example.com/e2e-updated'")
     expect(saved).toContain('filter: name(E2E-01)')
     expect(saved).toContain('filter: subtag(e2e_sub)')
+    expect(saved).toContain('filter: subtag(e2e_sub) && name(SUB-HK)')
     expect(saved).toContain('domain(geosite:gfw) -> proxy')
+    expect(saved).toContain('e2e_fixed {')
+    expect(saved).toContain('policy: fixed(0)')
+    expect(saved).toContain('filter: name(E2E-01, SG-01)')
     expect(saved).toContain('log_level: debug')
     expect(saved).toContain("lan_interface: 'ens2'")
     expect(saved).toContain("wan_interface: 'auto'")
@@ -417,6 +502,7 @@ test('首次初始化到编排保存的完整链路', async ({ page }) => {
     await expect(page.getByText('运行中', { exact: true })).toBeVisible()
     await expect(page.getByText('dae version v1.0.6')).toBeVisible()
     await expect(page.locator('.metric-card .n-skeleton')).toHaveCount(0)
+
     await page.getByRole('button', { name: '暂停' }).click()
     await page.getByRole('button', { name: '确认暂停' }).click()
     await expect(page.getByText('dae 已暂停', { exact: true })).toBeVisible()
@@ -427,6 +513,52 @@ test('首次初始化到编排保存的完整链路', async ({ page }) => {
     if (UPDATE_SCREENSHOTS) {
       await page.unroute(capabilityPattern, maskCapabilityPath)
     }
+  })
+
+  await test.step('节点选择页点选瓦片直接切换 fixed 分组，且不产生自动备份', async () => {
+    const backupDir = join(here, '.work', 'backups')
+    const backupCountBefore = readdirSync(backupDir).length
+    const policyRequests: string[] = []
+    const trackPolicyRequest = (request: import('@playwright/test').Request) => {
+      if (request.method() === 'PUT' && /\/api\/v1\/groups\/[^/]+\/policy$/.test(new URL(request.url()).pathname)) {
+        policyRequests.push(request.url())
+      }
+    }
+    page.on('request', trackPolicyRequest)
+
+    await page.goto('/nodes')
+    await expect(page.getByRole('heading', { name: '节点选择', level: 2 })).toBeVisible()
+    // e2e_fixed 的候选全部是显式本地节点(E2E-01、SG-01)，顺序可静态展开，应当铺出瓦片而不是索引框
+    const card = page.getByTestId('fixed-group-card-e2e_fixed')
+    await expect(card).toBeVisible()
+    await expect(card).toContainText('fixed(0)')
+    await expect(card).toContainText('当前 E2E-01')
+    const grid = page.getByTestId('fixed-group-grid-e2e_fixed')
+    await expect(grid).toBeVisible()
+
+    await card.getByTestId('fixed-group-tile-e2e_fixed-1').click()
+    await expect(page.getByText('已把 e2e_fixed 切到 SG-01 并完成无损重载')).toBeVisible()
+    await expect(card).toContainText('fixed(1)')
+    await expect(card).toContainText('当前 SG-01')
+    expect(policyRequests).toHaveLength(1)
+
+    // 点击已经选中的节点应当无操作：不发起第二次写入请求
+    await card.getByTestId('fixed-group-tile-e2e_fixed-1').click()
+    await page.locator('.page-toolbar').getByRole('button', { name: '重新读取' }).click()
+    await expect(card).toContainText('fixed(1)')
+    expect(policyRequests).toHaveLength(1)
+    page.off('request', trackPolicyRequest)
+
+    // 配置文件里该分组必须精确写成 fixed(1)，不是 fixed( 子串、也不能残留旧值或重复声明
+    const saved = readFileSync(configPath, 'utf8')
+    const fixedGroupBody = /e2e_fixed\s*\{([^}]*)\}/.exec(saved)?.[1] || ''
+    const policyLines = fixedGroupBody.split('\n').map((line) => line.trim()).filter((line) => line.startsWith('policy:'))
+    expect(policyLines).toHaveLength(1)
+    expect(policyLines[0]).toBe('policy: fixed(1)')
+
+    // 快速切换端点不产生自动备份——读真实文件系统才是可信的证据，不能只看接口响应
+    const backupCountAfter = readdirSync(backupDir).length
+    expect(backupCountAfter).toBe(backupCountBefore)
   })
 
   await test.step('原始配置与动态能力页面展示当前 dae 数据', async () => {
@@ -482,6 +614,45 @@ test('首次初始化到编排保存的完整链路', async ({ page }) => {
     await expect(page.locator('tr', { hasText: 'E2E 批量配置' })).toBeVisible()
     await capture(page, 'backups.png', 1600, 900)
 
+    await page.setViewportSize({ width: 390, height: 844 })
+    const mobileBackupList = page.getByTestId('mobile-backup-list')
+    const mobileSelection = page.getByTestId('mobile-backup-selection')
+    await expect(mobileBackupList).toBeVisible()
+    await expect(mobileSelection).toBeVisible()
+
+    const toolbarButtons = page.locator('.backup-toolbar-actions .n-button')
+    await expect(toolbarButtons).toHaveCount(3)
+    const toolbarTops = await toolbarButtons.evaluateAll((buttons) => buttons.map((button) => button.getBoundingClientRect().top))
+    expect(Math.max(...toolbarTops) - Math.min(...toolbarTops)).toBeLessThanOrEqual(1)
+
+    const selectAll = mobileSelection.getByRole('checkbox', { name: '全选', exact: true })
+    await selectAll.check()
+    const mobileBackupCheckboxes = mobileBackupList.getByRole('checkbox')
+    const mobileBackupCount = await mobileBackupCheckboxes.count()
+    expect(mobileBackupCount).toBeGreaterThan(0)
+    for (let index = 0; index < mobileBackupCount; index += 1) {
+      await expect(mobileBackupCheckboxes.nth(index)).toBeChecked()
+    }
+    await expect(mobileSelection).toHaveText(/已选 (\d+) \/ 共 \1 项/)
+    await selectAll.uncheck()
+
+    const firstMobileActions = mobileBackupList.locator('.backup-mobile-actions').first()
+    const actionButtons = firstMobileActions.locator('.n-button')
+    await expect(actionButtons).toHaveCount(5)
+    const actionTops = await actionButtons.evaluateAll((buttons) => buttons.map((button) => button.getBoundingClientRect().top))
+    expect(Math.max(...actionTops) - Math.min(...actionTops)).toBeLessThanOrEqual(1)
+    await expect(firstMobileActions.getByRole('button', { name: /编辑/ })).toBeVisible()
+    await expect(firstMobileActions.getByRole('button', { name: /删除/ })).toBeVisible()
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(1)
+
+    await page.setViewportSize({ width: 320, height: 720 })
+    const narrowActionTops = await actionButtons.evaluateAll((buttons) => buttons.map((button) => button.getBoundingClientRect().top))
+    expect(Math.max(...narrowActionTops) - Math.min(...narrowActionTops)).toBeLessThanOrEqual(1)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(1)
+
+    await page.setViewportSize({ width: 1600, height: 900 })
+    await expect(page.locator('tr', { hasText: 'E2E 已命名配置' })).toBeVisible()
+
     await renamedRow.getByRole('button', { name: '恢复' }).click()
     const diffModal = page.locator('.n-modal', { hasText: '配置差异 · E2E 已命名配置' })
     await expect(diffModal.getByText('这份存档与当前配置内容相同，无需恢复。')).toBeVisible()
@@ -491,7 +662,8 @@ test('首次初始化到编排保存的完整链路', async ({ page }) => {
     // 先让当前配置与存档产生差异，再验证“预览 -> 恢复”的完整事务入口。
     await page.goto('/config')
     const configEditor = page.locator('.config-editor textarea')
-    await configEditor.fill((await configEditor.inputValue()).replace('log_level: debug', 'log_level: info'))
+    await expect(configEditor).toHaveValue(/global \{/)
+    await configEditor.fill(`${(await configEditor.inputValue()).trimEnd()}\n\n# E2E 恢复差异\n`)
     await page.locator('.page-toolbar').getByRole('button', { name: '保存并重载' }).click()
     await page.locator('.n-dialog').getByRole('button', { name: '保存并重载' }).click()
     await expect(page.locator('.n-message').getByText('配置已保存并完成无损重载')).toBeVisible()
@@ -656,6 +828,66 @@ test('首次初始化到编排保存的完整链路', async ({ page }) => {
     await page.unroute('**/api/v1/dae/versions**')
   })
 
+  await test.step('预检并切换直接进入安装事务且不再二次确认', async () => {
+    let installRequests = 0
+    let compatibilityRequests = 0
+    await page.route('**/api/v1/dae/install', async (route) => {
+      if (route.request().method() === 'POST') {
+        installRequests++
+        expect(route.request().postDataJSON()).toEqual({
+          source: 'official', ref: 'v1.9.0', label: 'v1.9.0',
+        })
+        await route.fulfill({
+          status: 202,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            job: { phase: 'downloading', source: 'official', ref: 'v1.9.0', label: 'v1.9.0' },
+          }),
+        })
+        return
+      }
+      await route.fulfill({
+        contentType: 'application/json',
+        body: JSON.stringify({
+          status: {
+            binaryPath: '/usr/bin/dae', platform: 'linux-amd64', ready: true, present: true,
+            version: 'dae version v2.0.0',
+            managed: {
+              source: 'official', ref: 'v2.0.0', label: 'v2.0.0',
+              installedAt: '2026-07-30T00:00:00Z', sha256: 'e2e',
+            },
+            rollbackAvailable: true, serviceActive: true,
+          },
+          job: { phase: installRequests ? 'done' : 'idle' },
+        }),
+      })
+    })
+    await page.route('**/api/v1/dae/versions**', (route) => route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({ versions: [{
+        source: 'official', ref: 'v1.9.0', label: 'v1.9.0', description: '待切换版本',
+        publishedAt: '2026-07-01T00:00:00Z', installable: true,
+      }] }),
+    }))
+    await page.route('**/api/v1/dae/compatibility', async (route) => {
+      compatibilityRequests++
+      await route.fulfill({
+        contentType: 'application/json',
+        body: JSON.stringify({ job: { phase: 'idle' } }),
+      })
+    })
+
+    await page.goto('/versions')
+    await page.locator('tr', { hasText: 'v1.9.0' }).getByRole('button', { name: '预检并切换' }).click()
+    await expect.poll(() => installRequests).toBe(1)
+    await expect(page.locator('.n-dialog')).toHaveCount(0)
+    expect(compatibilityRequests).toBe(0)
+
+    await page.unroute('**/api/v1/dae/install')
+    await page.unroute('**/api/v1/dae/versions**')
+    await page.unroute('**/api/v1/dae/compatibility')
+  })
+
   await test.step('切换中隐藏事务告警并可管理本地版本', async () => {
     let applying = true
     let cached = true
@@ -749,6 +981,176 @@ test('首次初始化到编排保存的完整链路', async ({ page }) => {
     await page.unroute('**/api/v1/dae/cache')
   })
 
+  await test.step('连接活动分别展示历史流水与实时出站端点', async () => {
+    const reference = Date.now()
+    const at = (secondsAgo: number) => new Date(reference - secondsAgo * 1000).toISOString()
+    await page.route('**/api/v1/connections?*', (route) => route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({
+        snapshotAt: at(0),
+        snapshotOk: true,
+        serviceRunning: true,
+        socketWindowSeconds: 30,
+        logsOk: true,
+        logLevel: 'info',
+        summary: {
+          outboundTcp: 32, udpSockets: 1, sampledTcpPeak: 38, sampledUdpPeak: 4,
+          windowEvents: 205, windowClients: 4, windowTargets: 8,
+        },
+        facets: {
+          targets: [
+            { id: 'api.github.com', label: 'api.github.com', count: 72 },
+            { id: 'registry.npmjs.org', label: 'registry.npmjs.org', count: 49 },
+            { id: 'www.youtube.com', label: 'www.youtube.com', count: 33 },
+            { id: 'cdn.jsdelivr.net', label: 'cdn.jsdelivr.net', count: 21 },
+            { id: 'www.bilibili.com', label: 'www.bilibili.com', count: 13 },
+            { id: 'mirrors.example.net', label: 'mirrors.example.net', count: 8 },
+            { id: 'dns.google', label: 'dns.google', count: 5 },
+            { id: 'ntp.org', label: 'ntp.org', count: 4 },
+          ],
+          clients: [
+            { id: 'mac:02:00:00:00:00:10', label: '192.168.31.10', count: 96, note: '02:00:00:00:00:10' },
+            { id: 'mac:02:00:00:00:00:11', label: '192.168.31.11', count: 57, note: '02:00:00:00:00:11' },
+            { id: 'ip:2001:db8::10', label: '2001:db8::10', count: 31 },
+            { id: 'ip:192.168.31.12', label: '192.168.31.12', count: 21 },
+          ],
+          nodes: [
+            { id: 'demo-sg', label: 'demo-sg', count: 124 },
+            { id: 'demo-us', label: 'demo-us', count: 46 },
+            { id: 'demo-jp', label: 'demo-jp', count: 22 },
+          ],
+          groups: [
+            { id: 'proxy', label: 'proxy', count: 183 },
+            { id: 'direct', label: 'direct', count: 22 },
+          ],
+        },
+        endpoints: [
+          { address: '144.34.225.42:30128', count: 26 },
+          { address: '223.6.6.6:443', count: 4 },
+          { address: '38.55.107.116:443', count: 2 },
+          { address: '203.0.113.90:8443', count: 1 },
+        ],
+        entries: [
+          {
+            at: at(12), network: 'tcp4', src: '192.168.31.10:51324',
+            dst: 'api.github.com:443', dstAddr: '140.82.113.6:443', sniffed: 'api.github.com',
+            outbound: 'proxy', dialer: 'demo-sg', policy: 'min_moving_avg', pname: 'curl', mac: '02:00:00:00:00:10',
+          },
+          {
+            at: at(48), network: 'tcp6', src: '[2001:db8::10]:52100',
+            dst: '[2606:4700::6810:85e5]:443', dstAddr: '[2606:4700::6810:85e5]:443',
+            outbound: 'proxy', dialer: 'demo-us',
+          },
+          {
+            at: at(96), network: 'tcp4', src: '192.168.31.11:51325',
+            dst: 'registry.npmjs.org:443', dstAddr: '104.16.31.34:443', sniffed: 'registry.npmjs.org',
+            outbound: 'direct', mac: '02:00:00:00:00:11',
+          },
+          {
+            at: at(150), network: 'udp4', src: '192.168.31.12:5353',
+            dst: 'dns.example:53', dstAddr: '198.51.100.53:53', outbound: 'proxy', dialer: 'demo-jp',
+          },
+          {
+            at: at(220), network: 'tcp4', src: '192.168.31.13:51326',
+            dst: 'cdn.jsdelivr.net:443', dstAddr: '104.16.85.20:443', sniffed: 'cdn.jsdelivr.net',
+            outbound: 'proxy', offloaded: true, mac: '02:00:00:00:00:10',
+          },
+          {
+            at: at(1800), network: 'tcp4', src: '192.168.31.14:51327',
+            dst: 'old.example:443', dstAddr: '198.51.100.9:443', outbound: 'direct',
+          },
+        ],
+      }),
+    }))
+    await page.goto('/connections')
+    await expect(page.getByRole('heading', { name: '连接活动', level: 2 })).toBeVisible()
+    await expect(page.locator('.connection-pulse')).toContainText('32当前 TCP 出站')
+    await expect(page.locator('.connection-snapshot-note')).toContainText('近 30 秒已采样峰值：TCP 38 · UDP 4')
+    await expect(page.locator('.connection-facet-row', { hasText: 'api.github.com' })).toBeVisible()
+    await page.locator('.connection-facet-row', { hasText: 'api.github.com' }).click()
+    await expect(page.locator('tbody tr')).toHaveCount(1)
+    await page.locator('.connection-facet-row', { hasText: 'api.github.com' }).click()
+    await expect(page.locator('tbody tr')).toHaveCount(5)
+    await page.locator('.connection-facet-modes .n-radio-button', { hasText: '客户端' }).click()
+    await page.locator('.connection-facet-row', { hasText: '192.168.31.10' }).click()
+    await expect(page.locator('tbody tr')).toHaveCount(2)
+    await page.locator('.connection-facet-row', { hasText: '192.168.31.10' }).click()
+    await page.locator('.connection-facet-modes .n-radio-button', { hasText: '目标' }).click()
+    await page.getByRole('button', { name: 'TCP 端点 4' }).click()
+    await expect(page.locator('.n-drawer').getByText('203.0.113.90:8443')).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(page.locator('.n-drawer')).not.toBeVisible()
+    await expect(page.locator('tbody tr')).toHaveCount(5)
+    await expect(page.getByText('old.example:443')).toHaveCount(0)
+    await expect(page.getByText('存活', { exact: true })).toHaveCount(0)
+
+    await page.setViewportSize({ width: 1600, height: 600 })
+    const scrollState = await page.locator('.app-content > .n-layout-scroll-container').evaluate((element) => {
+      element.scrollTop = 320
+      return {
+        contentScrollTop: element.scrollTop,
+        contentOverflows: element.scrollHeight > element.clientHeight,
+        pageScrollTop: window.scrollY,
+      }
+    })
+    expect(scrollState.contentOverflows).toBe(true)
+    expect(scrollState.contentScrollTop).toBeGreaterThan(0)
+    expect(scrollState.pageScrollTop).toBe(0)
+    await expect.poll(async () => (await page.locator('.app-sidebar').boundingBox())?.y).toBe(0)
+
+    await page.setViewportSize({ width: 1600, height: 1000 })
+    await capture(page, 'connections.png', 1600, 1000)
+
+    await page.setViewportSize({ width: 390, height: 844 })
+    await expect(page.locator('.connection-mobile-row')).toHaveCount(5)
+    await expect(page.locator('.n-data-table')).toHaveCount(0)
+    await capture(page, 'connections-mobile.png', 390, 844)
+    await page.locator('.connection-facet-mobile').click()
+    await expect(page.locator('.n-drawer').getByText('活动分布')).toBeVisible()
+    await expect(page.locator('.n-drawer').getByText('api.github.com')).toBeVisible()
+    const drawerModes = page.locator('.connection-facet-drawer-modes button')
+    await expect(drawerModes).toHaveCount(4)
+    const modeBoxes = await drawerModes.evaluateAll((buttons) => buttons.map((button) => {
+      const box = button.getBoundingClientRect()
+      return { x: Math.round(box.x), y: Math.round(box.y), width: Math.round(box.width) }
+    }))
+    expect(modeBoxes[0].y).toBe(modeBoxes[1].y)
+    expect(modeBoxes[2].y).toBe(modeBoxes[3].y)
+    expect(modeBoxes[2].y).toBeGreaterThan(modeBoxes[0].y)
+    expect(Math.max(...modeBoxes.map(({ width }) => width)) - Math.min(...modeBoxes.map(({ width }) => width))).toBeLessThanOrEqual(1)
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: 'TCP 端点 4' }).click()
+    await expect(page.locator('.n-drawer').getByText('144.34.225.42:30128')).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+
+    await page.unroute('**/api/v1/connections?*')
+    await page.route('**/api/v1/connections?*', (route) => route.fulfill({
+      contentType: 'application/json',
+      body: JSON.stringify({
+        snapshotAt: at(0), snapshotOk: true, serviceRunning: true, socketWindowSeconds: 30,
+        logsOk: true, logLevel: 'warn',
+        summary: {
+          outboundTcp: 0, udpSockets: 0, sampledTcpPeak: 0, sampledUdpPeak: 0,
+          windowEvents: 0, windowClients: 0, windowTargets: 0,
+        },
+        facets: { targets: [], clients: [], nodes: [], groups: [] },
+        endpoints: [],
+        entries: [],
+      }),
+    }))
+    await page.goto('/connections')
+    await expect(page.getByText('当前 dae 输出级别为')).toBeVisible()
+    await expect(page.getByRole('button', { name: '切换为 info' })).toBeVisible()
+    await expect(page.getByText('当前日志级别不记录连接建立流水')).toBeVisible()
+    await expect(page.locator('.connection-pulse').getByText('未捕获', { exact: true })).toHaveCount(3)
+    await expect(page.locator('.connection-snapshot-note')).toContainText('“未捕获”不代表没有代理流量')
+    await expect(page.getByRole('button', { name: 'TCP 端点 未捕获' })).toBeDisabled()
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+    await page.setViewportSize({ width: 1600, height: 900 })
+    await page.unroute('**/api/v1/connections?*')
+  })
+
   await test.step('日志页展示多级近期记录并保持最新在前', async () => {
     await page.route('**/api/v1/logs?*', (route) => route.fulfill({
       contentType: 'application/json',
@@ -765,8 +1167,16 @@ test('首次初始化到编排保存的完整链路', async ({ page }) => {
     }))
     await page.goto('/logs')
     await expect(page.getByRole('heading', { name: 'journald 日志', level: 2 })).toBeVisible()
+    await expect(page.locator('.log-level-control')).toContainText('dae 输出级别')
+    await expect(page.locator('.log-select .n-base-selection')).toContainText('显示全部记录')
     await expect(page.locator('.log-row')).toHaveCount(8)
     await expect(page.locator('.log-row').first()).toContainText('[Reload] Finished')
+    await page.locator('.log-output-select .n-base-selection').click()
+    await clickVisibleOption(page, '信息 · info')
+    await page.getByRole('button', { name: '应用并重载' }).click()
+    await page.locator('.n-dialog').getByRole('button', { name: '保存并重载' }).click()
+    await expect(page.locator('.log-level-status')).toContainText('info')
+    expect(readFileSync(configPath, 'utf8')).toContain('log_level: info')
     await capture(page, 'logs.png', 1600, 900)
     await page.unroute('**/api/v1/logs?*')
   })
@@ -807,8 +1217,23 @@ test('首次初始化到编排保存的完整链路', async ({ page }) => {
     await page.getByRole('button', { name: '打开导航' }).click()
     const drawer = page.locator('.n-drawer')
     await expect(drawer.getByText('kdae-panel')).toBeVisible()
+    const drawerDashboard = drawer.locator('.n-menu-item-content', { hasText: '运行概览' })
+    const drawerOrchestration = drawer.locator('.n-menu-item-content', { hasText: '代理编排' })
+    await expect(drawerOrchestration).toHaveClass(/n-menu-item-content--selected/)
+    await expect.poll(() => drawerOrchestration.locator('a').evaluate((link) => document.activeElement === link)).toBe(true)
+    await expect(drawerDashboard).not.toHaveClass(/n-menu-item-content--selected/)
+    expect(await drawerDashboard.evaluate((item) => item.matches(':focus-within'))).toBe(false)
+    await drawer.getByText('Geo 数据', { exact: true }).click()
+    await expect(drawer).not.toBeVisible()
+    await expect(page).toHaveURL(/\/geo$/)
+    await page.getByRole('button', { name: '打开导航' }).click()
+    const drawerGeo = drawer.locator('.n-menu-item-content', { hasText: 'Geo 数据' })
+    await expect(drawerGeo).toHaveClass(/n-menu-item-content--selected/)
+    await expect.poll(() => drawerGeo.locator('a').evaluate((link) => document.activeElement === link)).toBe(true)
+    expect(await drawerDashboard.evaluate((item) => item.matches(':focus-within'))).toBe(false)
     await drawer.getByText('代理编排', { exact: true }).click()
     await expect(drawer).not.toBeVisible()
+    await expect(page).toHaveURL(/\/proxy$/)
 
     let overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
     expect(overflow).toBeLessThanOrEqual(1)
@@ -915,6 +1340,16 @@ test('首次初始化到编排保存的完整链路', async ({ page }) => {
     await page.goto('/diagnostics')
     await expect(page.getByRole('heading', { name: '故障诊断', level: 2 })).toBeVisible()
     await expect(page.locator('.diagnostic-item')).toHaveCount(6)
+    const diagnosticsPageBox = await page.locator('.diagnostics-page').boundingBox()
+    const finalDiagnosticBox = await page.locator('.diagnostic-item').last().boundingBox()
+    const fullLogsButton = page.getByRole('button', { name: '查看完整运行日志' })
+    const fullLogsButtonBox = await fullLogsButton.boundingBox()
+    expect(diagnosticsPageBox).not.toBeNull()
+    expect(finalDiagnosticBox).not.toBeNull()
+    expect(fullLogsButtonBox).not.toBeNull()
+    expect(Math.abs(fullLogsButtonBox!.x - diagnosticsPageBox!.x)).toBeLessThanOrEqual(1)
+    expect(Math.abs(fullLogsButtonBox!.width - diagnosticsPageBox!.width)).toBeLessThanOrEqual(1)
+    expect(fullLogsButtonBox!.y - finalDiagnosticBox!.y - finalDiagnosticBox!.height).toBeGreaterThanOrEqual(8)
     overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
     expect(overflow).toBeLessThanOrEqual(1)
     await page.unroute('**/api/v1/diagnostics/report')

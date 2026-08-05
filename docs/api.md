@@ -90,6 +90,24 @@ X-CSRF-Token: <csrfToken>
 | `422` | `configuration_invalid` | dae 拒绝候选配置 |
 | `502` | `configuration_apply_failed` | 保存后重载失败，响应包含回滚状态 |
 
+### 分组固定节点快速切换
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `PUT` | `/groups/{name}/policy` | 只改写指定分组的 `policy`，并立即重载 |
+
+```json
+{ "policy": "fixed(2)", "expectedHash": "读取配置时拿到的 SHA-256" }
+```
+
+只接受 `fixed(n)` 形式，`n` 为非负整数；改别的策略仍走 `PUT /config` 的完整保存。`expectedHash` 必填。服务端自己在 `group` 节里定位该分组的 `policy` 值并原地替换，其余字节（含注释、缩进和别的分组）保持不变，因此不需要也不接受完整配置正文。
+
+响应与 `PUT /config` 相同（`hash`、`applied`、`deferred`、`rolledBack`、`savedAt`），但 `backupId` 恒为空：这条路径**不产生自动备份**。改动只有一个策略值，重载失败的回滚用的是内存中的旧内容；而自动备份与手动存档共用 50 份、256 MiB 的保留上限，频繁切换会把命名存档挤掉。
+
+分组不存在、没有 `policy`、有多处 `policy` 声明、`policy` 值跨行，或 `policy` 与别的声明（如 `filter`）挤在同一行时返回 `422 group_policy_unlocatable`，此时应改用代理编排页的原文编辑。最后一种是为了不把同一行上别的声明连带删掉——定点替换只在这一行只有这一个声明时才安全。其余错误码与 `PUT /config` 一致，并共用同一把串行门。
+
+`fixed(n)` 的 `n` 是 dae 内部 dialer 列表中的下标。dae 构建该列表时按 tag（本地 `node` 节为一个 tag，每份订阅各一个）遍历一个 map，**跨 tag 的块顺序每次启动和每次重载都可能不同**，同一 tag 内部保持声明顺序；dae 解析失败的节点链接会被跳过且不占下标。因此面板只在一个分组的候选节点全部来自同一个 tag、且能逐一对齐时才展示节点名，其余情况只展示下标。即便如此，dae 的链接解析器仍可能拒绝面板认为合法的链接，那种情况下下标会错位而面板无从察觉。
+
 ## dae 版本管理
 
 默认开启。显式设置 `KDAE_PANEL_ENABLE_DAE_INSTALL=false` 时，以下接口一律返回 `503 dae_install_disabled`。
@@ -159,6 +177,8 @@ GitHub JSON 元数据另有 10 分钟进程内缓存；同 URL 的并发请求�
 |---|---|---|
 | `GET` | `/dae/geo` | geo 数据现状、可选来源与正在进行的任务 |
 | `POST` | `/dae/geo` | 更新到指定来源的最新版 |
+| `POST` | `/dae/geo/residuals/cleanup` | 清理不承载唯一旧数据的事务残留 |
+| `POST` | `/dae/geo/residuals/restore` | 恢复正式文件缺失时的旧数据回滚点 |
 | `GET` | `/dae/geo/sources` | 列出管理员保存的自定义来源 |
 | `POST` | `/dae/geo/sources` | 添加自定义来源 |
 | `PUT` | `/dae/geo/sources/{id}` | 修改自定义来源 |
@@ -176,7 +196,9 @@ Geo 数据管理默认开启，由 `KDAE_PANEL_ENABLE_GEO_UPDATE`（OpenWrt 上�
 
 自定义来源请求体包含 `label`、`geoipUrl`、`geoipSha256Url`、`geositeUrl`、`geositeSha256Url`。四条地址都必须是公网 HTTPS；保存时拒绝 userinfo、内网字面地址与 URL 片段，下载首跳和每次重定向会重新解析 DNS，并在实际连接前再次拒绝非公网地址。自定义请求使用独立客户端，不携带 GitHub Token。每个数据文件上限 64 MiB，校验文件上限 64 KiB，没有跳过 SHA-256 的开关。来源保存在权限 `0600` 的 `KDAE_PANEL_GEO_SOURCES_FILE`；当前更新记录正在引用的来源不能直接删除，需先用另一个来源成功更新。
 
-`GET` 返回 `status.sources`（每个来源的标识、展示名、全部信任根仓库与说明）、`status.defaultSource`（界面该预选哪个——用过就是上次那个）、`status.targetDir`（本次会写入哪个目录）、`status.searchPath`（dae 的完整查找顺序）、每个文件的实际路径与大小，以及 `files[].shadowed`——被优先级更高的副本遮蔽、因而不会生效的同名文件。
+`GET` 返回 `status.sources`（每个来源的标识、展示名、全部信任根仓库与说明）、`status.defaultSource`（界面该预选哪个——用过就是上次那个）、`status.searchPath`（dae 的完整查找顺序），以及每个文件的实际路径、大小、`targetPath` 和 `shadowed` 副本。两个文件可能分别在不同目录生效，因此写入位置以各自的 `targetPath` 为准；兼容字段 `status.targetDir` 仅在两者同目录时有值。
+
+异常退出可能留下 `status.residuals`。Geo 专属暂存文件超过一小时才会被认定为残留，可由清理端点删除，下一次更新也会自动清理；固定后缀 `.kdae-panel-previous` 是旧数据回滚点。正式文件缺失时只能调用恢复端点（请求体为 `{ "path": "..." }`），正式文件仍在时才允许清理。两个动作都会重新扫描并验证路径、使用全局控制门，客户端不能借此操作任意文件。
 
 `POST` 立即返回 `202` 与任务快照，进度靠轮询 `GET /dae/geo`，阶段与安装任务一致（`downloading` → `applying` → `done`/`failed`）。同一时刻只允许一个 geo 任务，重复提交返回 `409 geo_update_in_progress`；它与安装任务各有各的任务槽，但落盘阶段共用全局控制门。
 
@@ -211,7 +233,9 @@ dae 只在重载时重新拉取 `subscription` 链接，因此"订阅定时刷�
 
 重载应用的是磁盘上的当前配置，所以之前用 `apply: false` 保存但未应用的改动会随这次刷新一并生效。
 
-订阅内容本身的缓存由 dae 负责：把链接的 scheme 写成带 `-file` 后缀的形式（如 `https-file://`），dae 会将拉取成功的内容保存到 `config_dir/persist.d/<tag>.sub`，并在后续拉取失败时回退使用。面板只负责在配置里维护这一行，不自行下载或缓存订阅内容。
+订阅内容本身的缓存由 dae 负责：把链接的 scheme 写成带 `-file` 后缀的形式（如 `https-file://`），dae 会将拉取成功的内容保存到 `config_dir/persist.d/<tag>.sub`，并在后续拉取失败时回退使用。面板不自行下载或缓存订阅内容，只读解析这些缓存供分组成员选择。
+
+`GET /subscriptions/nodes` 返回现有缓存中的订阅来源和带稳定名称的节点。每个节点只包含 `name`、`protocol`、`host` 与同名匹配数 `matches`，不会返回分享链接、密码或 UUID。缓存缺失时该来源不出现在结果中；单个缓存损坏、超限或不是普通文件时，来源带 `problem`，不会影响其他缓存。单文件上限 8 MiB、来源上限 128 个、节点名称上限 4096 个。
 
 ## 面板自身更新
 
@@ -264,7 +288,7 @@ procd 下，以下四个接口的实际行为：`GET /panel/update`、`POST /pan
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `POST` | `/net/latency` | 从面板主机对目标做 TCP 握手延迟探测 |
+| `POST` | `/net/latency` | 探测节点主机延迟：公网使用 ICMP，内网使用 TCP |
 
 请求与响应示例：
 
@@ -279,16 +303,25 @@ procd 下，以下四个接口的实际行为：`GET /panel/update`、`POST /pan
 ```json
 {
   "results": [
-    { "host": "hk.example.com", "port": 443, "reachable": true, "latencyMs": 42.7 }
+    {
+      "host": "hk.example.com",
+      "port": 443,
+      "reachable": true,
+      "latencyMs": 42.7,
+      "resolvedIp": "203.0.113.8",
+      "method": "icmp"
+    }
   ]
 }
 ```
 
-单次最多 64 个目标，单目标超时 4 秒，同一时刻最多 16 个并发拨号（上限属于面板进程，多个并发请求共享）。
+单次最多 64 个目标，单目标总预算 4 秒，同一时刻最多 16 个并发目标（上限属于面板进程，多个并发请求共享）。域名先解析且不计入延迟；`resolvedIp` 是本轮实际选择的地址，`method` 标明结果来自 `tcp` 还是 `icmp`。
 
-`latencyMs` 是从发起拨号到 TCP 连接建立的耗时。目标为域名时它包含名称解析时间，因此冷缓存下的首次结果会偏高。该值反映面板主机到节点服务器的可达性，不等同于 dae 内部按 `tcp_check_url`/`udp_check_dns` 进行的健康检查，也不是 dae 选路时使用的延迟。
+公网地址一律发送三次 ICMP Echo 并返回中位数，不经过 dae 接管的 TCP/UDP 路径；ICMP 不通时明确返回无法测量，不回退到可能经过当前代理的 TCP。这个结果只表示节点主机的网络 RTT，不验证代理端口或协议可用性。内网、回环和链路本地地址则测三次 TCP 握手中位数，它们可能合法地低于 1 ms。两种方式都不包含名称解析时间。
 
-还有一层需要注意：dae 配置 `wan_interface` 时会劫持本机进程发出的流量，只有 dae 自身的连接凭 `so_mark_from_dae` 豁免。面板与 dae 同机运行，因此探测连接同样会进入 dae 的转发平面并按 routing 规则选路，测到的可能是经代理转发的路径而非物理直连。
+内网 TCP 探测 Socket 仍设置 dae 从 v1 系列起保留的 `0x100` 绕行 Mark。公网不使用任何延迟阈值判断：无论当前连接的是日本、美国或其他代理节点，TCP 都不会参与公网延迟结果，因此代理转发路径不会制造“看似合理但仍偏低”的数值。
+
+ICMP ping socket 通常受系统的 `ping_group_range` 控制；发行单元同时保留 `CAP_NET_RAW`，确保不同发行版上行为一致。旧安装通过面板自升级二进制后若看到 ICMP 权限错误，需要重新执行一次一键安装命令以更新 systemd 单元。
 
 单个目标不合法只影响它自己那条结果（`reachable: false` 并带 `error`），不会让整批探测失败；只有请求为空或超过 64 个目标才返回 `400`。目标列表会记入面板日志以供审计。
 
@@ -317,6 +350,7 @@ procd 下，以下四个接口的实际行为：`GET /panel/update`、`POST /pan
 | `POST` | `/service/actions/reload` | 运行中按服务后端记录的主进程号执行 `dae reload`；未运行则返回延后状态 |
 | `POST` | `/service/actions/suspend` | 执行 `dae suspend` |
 | `GET` | `/logs?limit=200` | 最近 1–500 条服务日志（systemd 后端读 journald，procd 后端读 `logread`） |
+| `GET` | `/connections?limit=500&window=15` | 连接建立流水、历史分布、当前日志级别与 dae 出站端点；条数 1–2000，时间窗 1–1440 分钟 |
 
 所有动作名和参数都由服务端白名单决定。URL、请求体和查询参数都不能注入额外命令参数。
 
@@ -331,6 +365,23 @@ JSON 里），因为那台机器上真的没有这个数：
 刻意不用 0 补齐缺失的那一个：`restarts: 0` 会把"服务反复崩溃"显示成"一次没崩过"，还会让版本
 切换的崩溃循环检测（比较观察窗口前后的 `restarts`）永远判定为稳定。procd 上那道检测改看主进程号
 是否变化，见 `internal/daeinstall/installer.go` 的 `observeAfterRestart`。
+
+连接活动响应把两个不同口径的数据明确分开：
+
+| 字段 | 来源 | 含义 |
+|---|---|---|
+| `entries` | dae `info` 级别的连接日志 | 历史建立流水，包含源、目的、嗅探域名、出站、节点、策略、进程和 MAC |
+| `facets.targets` / `nodes` / `groups` | 同上 | 所选时间窗内按目标、`dialer` 和 `outbound` 聚合的新建连接数 |
+| `facets.clients` | 同上 | 有效单播 MAC 作为稳定键、最新 IP 作为标签；无有效 MAC 时按 IP 聚合 |
+| `endpoints` | `/proc/net/tcp{,6}` 与 `/proc/<pid>/fd` | dae 此刻持有的 ESTABLISHED TCP socket，按远端 `IP:端口` 聚合 |
+| `summary.outboundTcp` | 同上 | dae 当前持有的 ESTABLISHED TCP socket 总数 |
+| `summary.udpSockets` | `/proc/net/udp{,6}` | dae 当前持有的 UDP socket 总数 |
+| `summary.sampledTcpPeak` / `sampledUdpPeak` | 最近成功的 procfs 快照 | `socketWindowSeconds` 秒内实际采样到的峰值；dae PID 变化后清空 |
+| `summary.windowEvents` / `windowClients` / `windowTargets` | 面板内存 | 所选时间窗内保留的事件、客户端和目标数 |
+
+`logsOk` 与 `snapshotOk` 分别表示两个来源是否可用；任一来源失败不会抹掉另一边的数据。`serviceRunning` 根据服务后端记录的主进程 PID 区分“dae 未运行”和“运行中但当前未捕获”，`socketWindowSeconds` 给出离散采样峰值窗口。`logLevel` 来自当前配置的 `global.log_level`，字段省略时按 dae 默认值 `info` 返回，无法可靠读取时省略。`warn` 或 `error` 不会产生连接建立流水，页面会保留实时 socket 快照并提供经配置事务切换到 `info` 的入口。日志事件在内存中最多保留 2000 条、最长 24 小时，面板重启后从当前日志窗口重新积累。分布在明细条数裁剪前计算，每个维度最多返回前 200 项，超限时 `facetLimited=true`。`truncated=true` 表示部分明细或端点不完整，页面计数只能基于面板当前保留或扫描到的数据。解析器拒绝未知协议与残缺连接行，只接收 `info` 事件；只有同时包含 `<->` 与连接元数据的候选行解析失败才计入 `dropped`，Netkit 设备对等普通生命周期日志不会制造误报。
+
+`endpoints` 是远端地址分布，不是节点名称映射：同一节点可能解析成多个地址，直连流量也可能完全留在 eBPF 数据面而不产生 dae userspace socket。当前值为零只表示这次离散采样没有命中，不能推出“没有代理流量”；峰值同样只汇总实际采样，不填补采样间隙。dae 没有公开逐条连接状态接口，因此 API 不提供 `live`、`closed` 一类猜测值。端点只读取服务后端的日志（journald 或 `logread`）与 Linux procfs，不读取 dae/kdae 内部 eBPF Map；与其他管理接口一样只允许已登录管理员访问。
 
 ## 错误格式
 
