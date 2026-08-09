@@ -77,6 +77,7 @@ EOF
 }
 
 # 假 init 脚本:记录每个子命令,按标记文件决定 enabled/running/reload 的结果。
+# stop_during_reload 模拟 reload 进行中服务被人停掉:reload 失败且 running 消失。
 write_init() {
 	name="$1"
 	cat > "$initdir/$name" <<EOF
@@ -85,7 +86,10 @@ echo "\$1" >> "$work/init_calls"
 case "\$1" in
 enabled) [ ! -e "$work/disabled" ] ;;
 running) [ -e "$work/running" ] ;;
-reload) [ ! -e "$work/reload_fails" ] ;;
+reload)
+	[ -e "$work/stop_during_reload" ] && rm -f "$work/running"
+	[ ! -e "$work/reload_fails" ]
+	;;
 *) : ;;
 esac
 EOF
@@ -131,17 +135,29 @@ test_missing_init_script() {
 	teardown
 }
 
-test_disabled_service() {
+# 手工 stop 往往不带 disable:停着的服务无论 enabled 与否都不该被 WAN 事件拉起。
+test_stopped_service_untouched() {
 	setup; write_init dae
+	run_hotplug ifup wan
+	[ "$(count_calls reload)" = 0 ] || fail "未运行的服务不该 reload"
+	[ "$(count_calls restart)" = 0 ] || fail "未运行的服务不该被拉起"
+	teardown
+}
+
+# 门槛是 running 而不是 enabled:运行中但被 disable 的服务照样 reload。
+test_running_but_disabled_still_reloads() {
+	setup; write_init dae
+	: > "$work/running"
 	: > "$work/disabled"
 	run_hotplug ifup wan
-	[ "$(count_calls reload)" = 0 ] || fail "未启用时不该 reload"
-	[ "$(count_calls restart)" = 0 ] || fail "未启用时不该 restart"
+	[ "$(count_calls reload)" = 1 ] || fail "运行中的服务不论 enabled 与否都该 reload"
+	[ "$(count_calls restart)" = 0 ] || fail "reload 成功后不该 restart"
 	teardown
 }
 
 test_wan_not_up() {
 	setup; write_init dae
+	: > "$work/running"
 	printf '{"up":false,"l3_device":"pppoe-wan"}\n' > "$work/ubus_status"
 	run_hotplug ifup wan
 	[ "$(count_calls reload)" = 0 ] || fail "WAN 未 up 时不该 reload"
@@ -152,6 +168,7 @@ test_wan_not_up() {
 
 test_wan_without_l3_device() {
 	setup; write_init dae
+	: > "$work/running"
 	printf '{"up":true}\n' > "$work/ubus_status"
 	run_hotplug ifup wan
 	[ "$(count_calls reload)" = 0 ] || fail "没有 l3_device 时不该 reload"
@@ -170,21 +187,25 @@ test_running_service_reloads_once() {
 	teardown
 }
 
-test_stopped_service_restarts_once() {
-	setup; write_init dae
-	run_hotplug ifup wan
-	[ "$(count_calls restart)" = 1 ] || fail "未运行的服务应恰好 restart 一次"
-	[ "$(count_calls reload)" = 0 ] || fail "未运行的服务不该 reload"
-	teardown
-}
-
 test_reload_failure_falls_back_to_restart() {
 	setup; write_init dae
 	: > "$work/running"
 	: > "$work/reload_fails"
 	run_hotplug ifup wan
 	[ "$(count_calls reload)" = 1 ] || fail "应当先尝试 reload"
-	[ "$(count_calls restart)" = 1 ] || fail "reload 失败后应退回 restart"
+	[ "$(count_calls restart)" = 1 ] || fail "reload 失败且服务仍在运行时应退回 restart"
+	teardown
+}
+
+# reload 失败的同时服务被人停掉:restart 兜底必须让位,不能把停掉的服务拉起来。
+test_reload_failure_after_stop_leaves_service_alone() {
+	setup; write_init dae
+	: > "$work/running"
+	: > "$work/reload_fails"
+	: > "$work/stop_during_reload"
+	run_hotplug ifup wan
+	[ "$(count_calls reload)" = 1 ] || fail "应当先尝试 reload"
+	[ "$(count_calls restart)" = 0 ] || fail "服务已被停掉时不该 restart"
 	teardown
 }
 
@@ -213,12 +234,13 @@ test_makefile_installs_hotplug() {
 test_ignores_other_interface
 test_ignores_other_actions
 test_missing_init_script
-test_disabled_service
+test_stopped_service_untouched
+test_running_but_disabled_still_reloads
 test_wan_not_up
 test_wan_without_l3_device
 test_running_service_reloads_once
-test_stopped_service_restarts_once
 test_reload_failure_falls_back_to_restart
+test_reload_failure_after_stop_leaves_service_alone
 test_custom_service_name
 test_script_parses
 test_makefile_installs_hotplug
