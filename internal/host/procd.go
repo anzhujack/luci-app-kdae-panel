@@ -120,6 +120,25 @@ func (m *procdManager) Status(ctx context.Context) (Status, error) {
 			status.ExecStartPath = instance.Command[0]
 		}
 	}
+	// procd 可以把 wrapper 记作 command[0]，即使 wrapper 最终 exec 的是 dae。
+	// 只有命令参数精确包含配置的绝对 dae 路径，且运行中主进程的 exe 链接与之
+	// 完全一致时才揭示实际核心；任一证据缺失或不一致都保留 wrapper。
+	if status.MainPID > 0 && len(instance.Command) > 1 &&
+		status.ExecStartPath != m.daeBinary && filepath.IsAbs(m.daeBinary) {
+		for _, argument := range instance.Command[1:] {
+			if argument != m.daeBinary {
+				continue
+			}
+			executable, err := os.Readlink(filepath.Join(procRoot, strconv.Itoa(status.MainPID), "exe"))
+			// 内核在运行中的可执行文件已被原子替换后附加固定的
+			// " (deleted)"。只剥离这一后缀，不能对任意相似路径放宽门禁。
+			executable = strings.TrimSuffix(executable, " (deleted)")
+			if err == nil && executable == m.daeBinary {
+				status.ExecStartPath = m.daeBinary
+			}
+			break
+		}
+	}
 	// ExecStartPath 绝不能留空：调用方靠它判断这台机器上有没有 dae，也靠它
 	// 决定把新版本写到哪。回退到面板配置的路径是安全的——init 脚本与面板的
 	// --dae-binary 读的是同一份 UCI，两者不可能分叉。

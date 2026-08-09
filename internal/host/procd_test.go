@@ -48,6 +48,12 @@ const ubusRunning = `{"dae":{"instances":{"instance1":{"running":true,"pid":4321
 const ubusStopped = `{"dae":{"instances":{"instance1":{"running":false,"pid":0,` +
 	`"command":["/usr/bin/dae","run","-c","/etc/dae/config.dae"]}}}}`
 
+const ubusWrapped = `{"dae":{"instances":{"instance1":{"running":true,"pid":4321,` +
+	`"command":["/usr/local/sbin/dae-run-isolated.py","/usr/bin/dae","run","-c","/etc/dae/config.dae"]}}}}`
+
+const ubusWrapperWithoutManagedDae = `{"dae":{"instances":{"instance1":{"running":true,"pid":4321,` +
+	`"command":["/usr/local/sbin/dae-run-isolated.py","/usr/bin/other-daemon"]}}}}`
+
 // fakeProcStartTicks 是假 /proc 里进程的启动时刻（开机后第 60 秒），
 // fakeProcSystemUptime 是假的开机时长，两者相减即期望的运行时长。
 const (
@@ -76,6 +82,14 @@ func wantStartedAt(now time.Time) string {
 func fakeProc(t *testing.T, pid int, rssKB uint64, utime, stime uint64, environ string) {
 	t.Helper()
 	fakeProcNamed(t, pid, "(dae)", rssKB, utime, stime, environ)
+}
+
+// fakeProcExecutable 为 fake /proc/<pid>/exe 建立内核同形态的符号链接。
+func fakeProcExecutable(t *testing.T, pid int, target string) {
+	t.Helper()
+	if err := os.Symlink(target, filepath.Join(procRoot, strconv.Itoa(pid), "exe")); err != nil {
+		t.Fatalf("创建 fake proc exe 链接: %v", err)
+	}
 }
 
 // fakeProcNamed 额外让调用方指定 comm 字段（含括号），用于覆盖可执行文件名
@@ -208,6 +222,82 @@ func TestProcdStatusRunning(t *testing.T) {
 	}
 	if status.Restarts != 0 {
 		t.Fatalf("Restarts = %d，procd 拿不到重启计数，必须留空", status.Restarts)
+	}
+}
+
+func TestProcdStatusReportsManagedCoreBehindWrapper(t *testing.T) {
+	dir := initScriptDir(t, "dae")
+	fakeProc(t, 4321, 2048, 30, 20, "")
+	fakeProcExecutable(t, 4321, "/usr/bin/dae")
+	runner := &scriptedRunner{t: t, replies: map[string]command.Result{
+		`ubus call service list {"name":"dae"}`: {Stdout: ubusWrapped},
+		filepath.Join(dir, "dae") + " enabled":  {},
+	}}
+	manager := newTestProcdManager(t, runner)
+
+	status, err := manager.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status 返回错误: %v", err)
+	}
+	if status.ExecStartPath != "/usr/bin/dae" {
+		t.Fatalf("ExecStartPath = %q，期望识别 wrapper 后实际运行的 /usr/bin/dae", status.ExecStartPath)
+	}
+}
+
+func TestProcdStatusRecognizesKernelDeletedSuffixForManagedCore(t *testing.T) {
+	dir := initScriptDir(t, "dae")
+	fakeProc(t, 4321, 2048, 30, 20, "")
+	fakeProcExecutable(t, 4321, "/usr/bin/dae (deleted)")
+	runner := &scriptedRunner{t: t, replies: map[string]command.Result{
+		`ubus call service list {"name":"dae"}`: {Stdout: ubusWrapped},
+		filepath.Join(dir, "dae") + " enabled":  {},
+	}}
+	manager := newTestProcdManager(t, runner)
+
+	status, err := manager.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status 返回错误: %v", err)
+	}
+	if status.ExecStartPath != "/usr/bin/dae" {
+		t.Fatalf("ExecStartPath = %q，内核 deleted 后缀不应隐藏仍在运行的受管核心", status.ExecStartPath)
+	}
+}
+
+func TestProcdStatusKeepsWrapperWhenManagedCoreExecutableMismatches(t *testing.T) {
+	dir := initScriptDir(t, "dae")
+	fakeProc(t, 4321, 2048, 30, 20, "")
+	fakeProcExecutable(t, 4321, "/usr/local/bin/other-dae")
+	runner := &scriptedRunner{t: t, replies: map[string]command.Result{
+		`ubus call service list {"name":"dae"}`: {Stdout: ubusWrapped},
+		filepath.Join(dir, "dae") + " enabled":  {},
+	}}
+	manager := newTestProcdManager(t, runner)
+
+	status, err := manager.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status 返回错误: %v", err)
+	}
+	if status.ExecStartPath != "/usr/local/sbin/dae-run-isolated.py" {
+		t.Fatalf("ExecStartPath = %q，/proc 主进程可执行文件不一致时必须保留 wrapper", status.ExecStartPath)
+	}
+}
+
+func TestProcdStatusKeepsWrapperWhenManagedCoreAbsentFromCommand(t *testing.T) {
+	dir := initScriptDir(t, "dae")
+	fakeProc(t, 4321, 2048, 30, 20, "")
+	fakeProcExecutable(t, 4321, "/usr/bin/dae")
+	runner := &scriptedRunner{t: t, replies: map[string]command.Result{
+		`ubus call service list {"name":"dae"}`: {Stdout: ubusWrapperWithoutManagedDae},
+		filepath.Join(dir, "dae") + " enabled":  {},
+	}}
+	manager := newTestProcdManager(t, runner)
+
+	status, err := manager.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status 返回错误: %v", err)
+	}
+	if status.ExecStartPath != "/usr/local/sbin/dae-run-isolated.py" {
+		t.Fatalf("ExecStartPath = %q，wrapper 命令未引用受管 dae 时必须保留 wrapper", status.ExecStartPath)
 	}
 }
 
