@@ -37,8 +37,11 @@ jobs:
       - name: LuCI 辅助模块测试
         run: node --test openwrt/luci-app-kdae-panel/tests/*.mjs
 
-      - name: dae hotplug 行为测试
-        run: sh openwrt/kdae-panel/tests/dae_hotplug_test.sh
+      - name: OpenWrt 软件包 shell 测试
+        run: |
+          for t in openwrt/kdae-panel/tests/*_test.sh; do
+            sh "$t" || exit 1
+          done
 
       - name: 确认嵌入资源已同步
         run: git diff --exit-code -- internal/webui/dist

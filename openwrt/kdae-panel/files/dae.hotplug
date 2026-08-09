@@ -6,9 +6,9 @@
 # 也没人绑定它。WAN 上线后让运行中的 dae 走无损 reload(与启动共用控制面
 # 构建路径,会重新解析 auto 并重挂接口)。
 #
-# 只碰运行中的服务:手工 stop 往往不带 disable,enabled 不代表"现在应当运行",
-# WAN 事件绝不启动一个没在运行的 dae。开机竞态下 dae 是"运行中但 WAN 绑定
-# 为空",reload 足够,不需要 start。
+# 自启动开关是唯一的拉起依据:停着且开了自启动的服务才 start(自启动的语义
+# 就是"这台机器上它该跑着"),停着且没开自启动的绝不拉起——手工停掉且
+# disable 的服务必须保持停止。reload 不是拉起,不看自启动开关。
 #
 # 90 前缀让本脚本排在 fw4 的 20-firewall 之后:同一次事件里防火墙已在前台
 # reload 完毕,这里的三秒只为路由等剩余收敛兜底。
@@ -20,7 +20,8 @@ service_name="$(uci -q get kdae-panel.main.service_name)"
 [ -n "$service_name" ] || service_name=dae
 init_script="${KDAE_INIT_DIR:-/etc/init.d}/$service_name"
 [ -x "$init_script" ] || exit 0
-"$init_script" running || exit 0
+# 运行中的要 reload,停着且开自启动的要 start;两者都不沾边就不必进后台。
+"$init_script" running || "$init_script" enabled || exit 0
 
 # netifd 对 iface hotplug 是全局串行队列,只等 hotplug-call 进程退出;
 # 等待与复查放进后台子进程,主调用立即返回,不挡其他接口的事件。
@@ -30,12 +31,17 @@ init_script="${KDAE_INIT_DIR:-/etc/init.d}/$service_name"
 	[ "$(printf '%s' "$status" | jsonfilter -e '@.up' 2>/dev/null)" = "true" ] || exit 0
 	l3_device="$(printf '%s' "$status" | jsonfilter -e '@.l3_device' 2>/dev/null)"
 	[ -n "$l3_device" ] || exit 0
-	# 等待期间服务可能被人停掉,复查一次;reload 失败后同理——只有仍在
-	# 运行的服务才值得 restart 兜底,否则就是把用户停掉的服务拉起来。
-	"$init_script" running || exit 0
-	logger -t kdae-dae "wan 上线($l3_device):reload $service_name 重新探测接口"
-	"$init_script" reload && exit 0
-	"$init_script" running || exit 0
-	logger -t kdae-dae "reload 失败,restart $service_name"
-	"$init_script" restart
+
+	if "$init_script" running; then
+		logger -t kdae-dae "wan 上线($l3_device):reload $service_name 重新探测接口"
+		"$init_script" reload && exit 0
+		# reload 因服务恰好被停而失败时,兜底分支必须让位,不把停掉的拉回来。
+		"$init_script" running || exit 0
+		logger -t kdae-dae "reload 失败,restart $service_name"
+		"$init_script" restart
+	else
+		"$init_script" enabled || exit 0
+		logger -t kdae-dae "wan 上线($l3_device):$service_name 已开自启动但未运行,start 拉起"
+		"$init_script" start
+	fi
 ) >/dev/null 2>&1 &

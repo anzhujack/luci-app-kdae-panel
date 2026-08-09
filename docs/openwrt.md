@@ -129,14 +129,15 @@ logread -e kdae-panel
 ## WAN 上线后的自动恢复
 
 `kdae-panel` 随包安装 `/etc/hotplug.d/iface/90-kdae-dae`：逻辑接口 `wan` 的 `ifup` 事件触发时，
-若 dae **正在运行**，脚本在后台等待三秒、经 `ubus call network.interface.wan status` 确认 WAN
-仍然 `up` 且有 `l3_device` 之后，执行无损 `reload`（reload 失败且服务仍在运行时才退回
-`restart`）。动作以 `kdae-dae` 标签写入系统日志（`logread -e kdae-dae`）。
+脚本在后台等待三秒、经 `ubus call network.interface.wan status` 确认 WAN 仍然 `up` 且有
+`l3_device` 之后——**正在运行**的 dae 执行无损 `reload`（reload 失败且服务仍在运行时才退回
+`restart`）；**停着但开了自启动**（`/etc/init.d/dae enabled`）的执行 `start` 拉起。动作以
+`kdae-dae` 标签写入系统日志（`logread -e kdae-dae`）。
 
-**停着的 dae 一律不碰。** 门槛是"正在运行"而不是"已启用"：手工 `stop` 往往不带 `disable`，
-`enabled` 只描述开机策略，不代表此刻应当运行——WAN 事件绝不会把你停掉的 dae 拉起来。
-开机竞态也不需要拉起：`auto` 解析为空不阻止 dae 启动，竞态的产物是"运行中但 WAN 绑定为空"，
-reload 恰好修它。
+**自启动开关是唯一的拉起依据。** 开着自启动的 dae 停着，通常意味着启动失败或异常退出，WAN
+就绪后把它带回来正是自启动的语义；没开自启动的 dae 绝不会被 WAN 事件拉起——手工停掉并
+`disable` 的服务保持停止。reload 不是拉起，运行中的 dae 无论是否开自启动都会被 reload：
+开机竞态的产物是"运行中但 WAN 绑定为空"（`auto` 解析为空不阻止 dae 启动），reload 恰好修它。
 
 要解决的问题是开机竞态：dae 对 `wan_interface: auto` 只在构建控制面时解析一次，PPPoE 高峰期
 拨号慢于 dae 启动时，`auto` 解析为空且不报错，之后 `pppoe-wan` 出现也没人绑定它，直到服务被
@@ -150,7 +151,7 @@ reload 恰好修它。
 - 只响应 `wan` 的 `ifup`；`ifdown`、`ifupdate`、`wan_6` 与其他接口一概忽略。逻辑接口名不叫
   `wan` 的环境（多 WAN 等）不在覆盖范围。
 - 遵循 `kdae-panel.main.service_name`，与面板、init 脚本认同一个服务名。
-- 三秒等待期间 WAN 再次掉线或 dae 被停掉时，复查不通过，一切保持原状，等下一次 `ifup`。
+- 三秒等待期间 WAN 再次掉线时，复查不通过，一切保持原状，等下一次 `ifup`。
 
 ## UCI 配置项表
 
@@ -240,8 +241,14 @@ uci commit kdae-panel
 
 升级过程中面板会短暂停止：opkg 先执行旧包的 `prerm`（`stop` + `disable`），换完文件后再执行新包的
 `postinst`（`enable` + `start`），因此命令返回时面板已经带着新版本重新跑起来了。apk 走的是自己的
-`post-upgrade` 钩子，内容由同一份 `postinst` 生成，净效果相同。dae 本身不受影响，它是独立的 procd
-服务，升级面板不会中断代理。
+`post-upgrade` 钩子，内容由同一份 `postinst` 生成，净效果相同。
+
+**dae 在升级中的遭遇由自启动开关决定。** OpenWrt 的 `default_prerm`/`default_postinst` 会对包内
+每个 init 脚本（`/etc/init.d/dae` 也在内）无条件执行 `stop` 与 `start`，因此升级面板时：开了
+自启动的 dae 会被短暂重启（正在跑的中断几秒后回来，停着的被拉起——自启动的语义如此）；
+没开自启动的 dae 不会被启动——`dae.init` 在 `PKG_UPGRADE=1` 且未 `enabled` 时拒绝 `start`，
+手工停掉并 `disable` 的服务升级后保持停止。注意一个推论：正在运行但**没开**自启动的 dae，
+升级会把它停下且不再拉起，需要的话升级后手动 `start`（或先开自启动再升级）。
 
 **包管理器只按包名和版本判断该不该动手**（下面以 opkg 为例，apk 同理），两种情况下它会拒绝装：
 

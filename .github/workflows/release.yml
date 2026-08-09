@@ -39,7 +39,7 @@ jobs:
           npm test --prefix web
           npm run build --prefix web
           node --test openwrt/luci-app-kdae-panel/tests/*.mjs
-          sh openwrt/kdae-panel/tests/dae_hotplug_test.sh
+          for t in openwrt/kdae-panel/tests/*_test.sh; do sh "$t" || exit 1; done
           git diff --exit-code -- internal/webui/dist
           go test ./...
           go vet ./...

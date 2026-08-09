@@ -6,6 +6,13 @@ START=90
 STOP=15
 
 start_service() {
+	# 包升级时 default_postinst 会无条件 start 包内每个 init 脚本(default_prerm
+	# 则无条件 stop)。dae 是否该跑由用户的自启动开关决定:没开自启动的 dae
+	# 不能被升级拉起或复活。PKG_UPGRADE 只在 opkg/apk 的升级维护脚本环境里
+	# 存在,手动 start 不受影响——disabled 的服务照样能手动启动。
+	if [ "${PKG_UPGRADE:-}" = 1 ] && ! enabled; then
+		return 0
+	fi
 	config_load kdae-panel
 
 	local dae_binary dae_config

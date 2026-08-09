@@ -135,16 +135,28 @@ test_missing_init_script() {
 	teardown
 }
 
-# 手工 stop 往往不带 disable:停着的服务无论 enabled 与否都不该被 WAN 事件拉起。
-test_stopped_service_untouched() {
+# 停着且没开自启动的服务绝不拉起:disable 表达的就是"这台机器上它不该自己跑"。
+test_stopped_disabled_untouched() {
 	setup; write_init dae
+	: > "$work/disabled"
 	run_hotplug ifup wan
-	[ "$(count_calls reload)" = 0 ] || fail "未运行的服务不该 reload"
-	[ "$(count_calls restart)" = 0 ] || fail "未运行的服务不该被拉起"
+	[ ! -f "$work/init_calls" ] || ! grep -qE '^(start|restart|reload)$' "$work/init_calls" \
+		|| fail "停着且未开自启动的服务不该被触碰"
 	teardown
 }
 
-# 门槛是 running 而不是 enabled:运行中但被 disable 的服务照样 reload。
+# 自启动开着的服务停着,说明启动失败或异常退出:WAN 就绪后拉起正是自启动的语义。
+test_stopped_enabled_starts_once() {
+	setup; write_init dae
+	run_hotplug ifup wan
+	[ "$(count_calls start)" = 1 ] || fail "停着且开自启动的服务应恰好 start 一次"
+	[ "$(count_calls reload)" = 0 ] || fail "未运行的服务不该 reload"
+	[ "$(count_calls restart)" = 0 ] || fail "start 拉起时不该 restart"
+	grep -q kdae-dae "$work/logger_calls" 2>/dev/null || fail "拉起应以 kdae-dae 标签记录日志"
+	teardown
+}
+
+# reload 不是拉起:运行中但被 disable 的服务照样 reload。
 test_running_but_disabled_still_reloads() {
 	setup; write_init dae
 	: > "$work/running"
@@ -234,7 +246,8 @@ test_makefile_installs_hotplug() {
 test_ignores_other_interface
 test_ignores_other_actions
 test_missing_init_script
-test_stopped_service_untouched
+test_stopped_disabled_untouched
+test_stopped_enabled_starts_once
 test_running_but_disabled_still_reloads
 test_wan_not_up
 test_wan_without_l3_device
