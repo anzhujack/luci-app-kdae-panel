@@ -260,7 +260,7 @@ jobs:
           done
           tar -tzf "$workdir"/data.tar.gz > "$workdir/files"
           for path in usr/bin/kdae-panel etc/init.d/kdae-panel etc/init.d/dae \
-                      etc/config/kdae-panel; do
+                      etc/config/kdae-panel etc/hotplug.d/iface/90-kdae-dae; do
             grep -q "$path\$" "$workdir/files" || { echo "包内缺少 $path"; exit 1; }
           done
 
@@ -296,7 +296,7 @@ jobs:
           "$apk_bin" --allow-untrusted extract --no-chown \
             --destination "$workdir/root" "$backend"
           for path in usr/bin/kdae-panel etc/init.d/kdae-panel etc/init.d/dae \
-                      etc/config/kdae-panel; do
+                      etc/config/kdae-panel etc/hotplug.d/iface/90-kdae-dae; do
             [ -f "$workdir/root/$path" ] || { echo "包内缺少 $path"; exit 1; }
           done
 

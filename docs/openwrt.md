@@ -126,6 +126,29 @@ logread -e kdae-panel
 早于这套同步逻辑的面板留下过「正在运行但没 enable」的机器：面板启动时会检查一次，把这种组合补成
 开机自启。反过来不成立——已经停止的服务不会被自动 `disable`，也不会被自动启动。
 
+## WAN 上线后的自动恢复
+
+`kdae-panel` 随包安装 `/etc/hotplug.d/iface/90-kdae-dae`：逻辑接口 `wan` 的 `ifup` 事件触发时，
+若 dae 已启用（`/etc/init.d/dae enabled`），脚本在后台等待三秒、经
+`ubus call network.interface.wan status` 确认 WAN 仍然 `up` 且有 `l3_device` 之后——运行中的
+dae 执行无损 `reload`，已启用但未运行的执行 `restart`（reload 失败时也退回 restart）。
+动作以 `kdae-dae` 标签写入系统日志（`logread -e kdae-dae`）。
+
+要解决的问题是开机竞态：dae 对 `wan_interface: auto` 只在构建控制面时解析一次，PPPoE 高峰期
+拨号慢于 dae 启动时，`auto` 解析为空且不报错，之后 `pppoe-wan` 出现也没人绑定它，直到服务被
+人工重启。`reload` 与启动共用控制面构建路径，会重新解析 `auto` 并重新绑定接口，同时不中断
+存量连接——与配置保存、geo 更新用的是同一条无损路径。
+
+运行期间的 PPPoE 重连大多不需要这个钩子：dae 自带接口监听，同名接口重建后会自动重挂 eBPF
+程序（日志里的 "New link creation … is detected"），此时钩子触发的 reload 只是无损的兜底。
+其他要点：
+
+- 只响应 `wan` 的 `ifup`；`ifdown`、`ifupdate`、`wan_6` 与其他接口一概忽略。逻辑接口名不叫
+  `wan` 的环境（多 WAN 等）不在覆盖范围。
+- 用户明确禁用 dae 后，WAN 事件不会把它拉起来。
+- 遵循 `kdae-panel.main.service_name`，与面板、init 脚本认同一个服务名。
+- 三秒等待期间 WAN 再次掉线时状态复查不通过，dae 保持原状，等下一次 `ifup`。
+
 ## UCI 配置项表
 
 节名固定为 `kdae-panel.main`。修改后需要执行：

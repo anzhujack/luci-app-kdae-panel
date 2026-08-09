@@ -74,6 +74,8 @@ define Package/kdae-panel/install
 	$(INSTALL_BIN) ./files/dae.init $(1)/etc/init.d/dae
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_CONF) ./files/kdae-panel.config $(1)/etc/config/kdae-panel
+	$(INSTALL_DIR) $(1)/etc/hotplug.d/iface
+	$(INSTALL_BIN) ./files/dae.hotplug $(1)/etc/hotplug.d/iface/90-kdae-dae
 endef
 
 define Package/kdae-panel/postinst
