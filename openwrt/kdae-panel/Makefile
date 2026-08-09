@@ -71,11 +71,13 @@ define Package/kdae-panel/install
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/kdae-panel $(1)/usr/bin/kdae-panel
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/kdae-panel.init $(1)/etc/init.d/kdae-panel
-	$(INSTALL_BIN) ./files/dae.init $(1)/etc/init.d/dae
+	# 25.12 的 APK backend 只管理面板，不覆盖设备已有的 dae 生命周期文件；
+	# 24.10 的 IPK 保留原有 dae init 与 WAN hotplug payload。
+	$(if $(CONFIG_USE_APK),,$(INSTALL_BIN) ./files/dae.init $(1)/etc/init.d/dae)
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_CONF) ./files/kdae-panel.config $(1)/etc/config/kdae-panel
 	$(INSTALL_DIR) $(1)/etc/hotplug.d/iface
-	$(INSTALL_BIN) ./files/dae.hotplug $(1)/etc/hotplug.d/iface/90-kdae-dae
+	$(if $(CONFIG_USE_APK),,$(INSTALL_BIN) ./files/dae.hotplug $(1)/etc/hotplug.d/iface/90-kdae-dae)
 endef
 
 define Package/kdae-panel/postinst
